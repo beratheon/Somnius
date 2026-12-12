@@ -72,6 +72,7 @@ struct ContentView: View {
                     currentSeason: playback.playingSeason,
                     currentEpisode: playback.playingEpisode,
                     initialLinks: playback.scrapedLinks,
+                    initialActiveLinkID: playback.selectedResolvedLinkID,
                     onDismiss: {
                         playback.dismissPlayerToDetails()
                     },

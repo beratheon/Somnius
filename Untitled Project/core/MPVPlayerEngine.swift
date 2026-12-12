@@ -301,6 +301,8 @@ public class MPVPlayerEngine: ObservableObject {
     private var pendingIMDbID: String? = nil
     private var pendingIsExternalAudio: Bool = false
     private var lastObservedTime: Double = 0
+    private var loadGeneration: Int = 0
+    nonisolated(unsafe) private var activeLoadGeneration: Int = 0
 
     public init() {
     }
@@ -310,8 +312,11 @@ public class MPVPlayerEngine: ObservableObject {
         ensureEngineInitialized()
 
         if let pending = self.pendingURL, self.mpv != nil {
+            let start = self.pendingStartTime ?? 0
+            self.pendingURL = nil
+            self.pendingStartTime = nil
             print("🚀 [MPVPlayerEngine] Executing pending stream load: \(pending.absoluteString)")
-            loadStreamNow(url: pending, startTime: self.pendingStartTime ?? 0)
+            loadStreamNow(url: pending, startTime: start)
         }
     }
 
@@ -366,14 +371,14 @@ public class MPVPlayerEngine: ObservableObject {
         mpv_set_option_string(handle, "demuxer-max-back-bytes", "\(tuning.demuxerBackMB)MiB")
         mpv_set_option_string(handle, "demuxer-readahead-secs", "\(tuning.readaheadSecs)")
         mpv_set_option_string(handle, "stream-buffer-size", "\(tuning.streamBufferKB)KiB")
-        mpv_set_option_string(handle, "network-timeout", "\(tuning.networkTimeoutSecs)")
-        // Instant First-Frame Demuxer & Auto-Reconnect Tuning (cuts P2P & 24 Mbps startup in half!)
+        mpv_set_option_string(handle, "network-timeout", "\(max(15, tuning.networkTimeoutSecs))")
+        // Fast First-Frame Demuxer, Instant Keyframe Seeking & Resilient Auto-Reconnect
         mpv_set_option_string(handle, "demuxer-lavf-probesize", "1048576")
         mpv_set_option_string(handle, "demuxer-lavf-analyzeduration", "1.5")
         mpv_set_option_string(handle, "demuxer-seekable-cache", "yes")
-        mpv_set_option_string(handle, "hr-seek", "yes")
+        mpv_set_option_string(handle, "hr-seek", "no")
         mpv_set_option_string(handle, "vd-lavc-fast", "yes")
-        mpv_set_option_string(handle, "stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2,rw_timeout=8000000")
+        mpv_set_option_string(handle, "stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2,rw_timeout=18000000")
         mpv_set_option_string(handle, "keep-open", "yes")
         mpv_set_option_string(handle, "ytdl", "no")
         mpv_set_option_string(handle, "input-media-keys", "yes")
@@ -488,11 +493,15 @@ public class MPVPlayerEngine: ObservableObject {
                 case MPV_EVENT_END_FILE:
                     print("⏹️ [MPVPlayerEngine] MPV_EVENT_END_FILE")
                     if let endFile = UnsafePointer<mpv_event_end_file>(OpaquePointer(event.data))?.pointee {
-                        if endFile.reason == MPV_END_FILE_REASON_ERROR {
-                            let errStr = String(cString: mpv_error_string(endFile.error))
+                        let reason = endFile.reason
+                        let errCode = endFile.error
+                        if reason == MPV_END_FILE_REASON_ERROR {
+                            let errStr = String(cString: mpv_error_string(errCode))
+                            let genAtEvent = self.activeLoadGeneration
                             print("❌ [MPVPlayerEngine] File ended with error: \(errStr)")
                             DispatchQueue.main.async {
-                                if self.pendingURL == nil {
+                                // Only report error if no newer stream load superseded this one
+                                if self.pendingURL == nil && genAtEvent == self.loadGeneration {
                                     self.isPlaying = false
                                     self.isBuffering = false
                                     self.playbackError = "Media stream playback failed (\(errStr))."
@@ -500,10 +509,14 @@ public class MPVPlayerEngine: ObservableObject {
                             }
                             break
                         }
+                        // Ignore STOP/REDIRECT caused by loadfile replace
+                        if reason == MPV_END_FILE_REASON_STOP || reason == MPV_END_FILE_REASON_REDIRECT {
+                            break
+                        }
                     }
+                    let genAtEnd = self.activeLoadGeneration
                     DispatchQueue.main.async {
-                        // Only reset state if there is no pending stream currently loading
-                        if self.pendingURL == nil {
+                        if self.pendingURL == nil && genAtEnd == self.loadGeneration {
                             self.isPlaying = false
                             self.isBuffering = false
                         }
@@ -639,8 +652,6 @@ public class MPVPlayerEngine: ObservableObject {
         self.currentEmbeddedSubtitleImage = nil
         self.chapterIntroRange = nil
         self.chapterCreditsStart = nil
-        self.pendingURL = url
-        self.pendingStartTime = startTime > 0 ? startTime : nil
         self.activeIMDbID = imdbID
         self.isExternalAudioInjected = isExternalAudio
 
@@ -653,18 +664,27 @@ public class MPVPlayerEngine: ObservableObject {
 
         ensureEngineInitialized()
         guard let _ = mpv else {
+            self.pendingURL = url
+            self.pendingStartTime = startTime > 0 ? startTime : nil
             print("⏳ [MPVPlayerEngine] View not yet attached; queuing stream for attachment.")
             return
         }
 
+        self.pendingURL = nil
+        self.pendingStartTime = nil
         loadStreamNow(url: url, startTime: startTime)
     }
 
     private func loadStreamNow(url: URL, startTime: Double) {
+        self.loadGeneration += 1
+        let gen = self.loadGeneration
         var args = ["loadfile", url.absoluteString, "replace"]
         if startTime > 0 {
             args.append("-1")
             args.append("start=\(Int(startTime))")
+        }
+        eventQueue.async { [weak self] in
+            self?.activeLoadGeneration = gen
         }
         executeCommandAsync(args)
         // Explicitly clear pause property in libmpv so sequential playback starts unpaused immediately
@@ -720,7 +740,7 @@ public class MPVPlayerEngine: ObservableObject {
         } else {
             DispatchQueue.main.async { self.currentTime = target }
         }
-        executeCommandAsync(["seek", "\(target)", "absolute"])
+        executeCommandAsync(["seek", "\(target)", "absolute+keyframes"])
     }
 
     public func seekRelative(_ seconds: Double) {

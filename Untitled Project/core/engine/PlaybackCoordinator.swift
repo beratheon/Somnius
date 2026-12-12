@@ -56,6 +56,7 @@ final class PlaybackCoordinator: ObservableObject {
 
     @Published var scrapedLinks: [AggregatedLink] = []
     @Published var selectedStreamURL: URL? = nil
+    @Published var selectedResolvedLinkID: String? = nil
     @Published var showPlayer: Bool = false
     @Published var isFetchingStreams: Bool = false
     @Published var hasFinishedScraping: Bool = false
@@ -423,6 +424,7 @@ final class PlaybackCoordinator: ObservableObject {
         var didEarlyLaunch = false
         var quorumContinuation: CheckedContinuation<[AggregatedLink], Never>? = nil
         var quorumTimerTask: Task<Void, Never>? = nil
+        var batchCount = 0
 
         let fastLinks: [AggregatedLink] = await withCheckedContinuation { continuation in
             quorumContinuation = continuation
@@ -443,28 +445,41 @@ final class PlaybackCoordinator: ObservableObject {
                             guard now.timeIntervalSince(lastAutoBatchTime) >= 0.2 else { return }
                             lastAutoBatchTime = now
                             Task { @MainActor in
+                                batchCount += 1
                                 self.scrapedLinks = partialLinks
                                 self.preparingStage = .scanningProviders(foundCount: partialLinks.count)
                                 let liveBw = BandwidthEngine.shared.effectiveBandwidthMbps
                                 self.preparingStreamSubtitle = "Discovered \(partialLinks.count) streams — fitting for \(Int(liveBw)) Mbps…"
 
-                                // Trigger 450ms early-launch quorum once speed is known AND a Silk/Comfortable match arrives!
+                                // Don't jump the gun on tiny early YTS/single-provider batches before Torrentio/TorrentsDB/Comet arrive!
                                 if !didEarlyLaunch && quorumTimerTask == nil && !partialLinks.isEmpty && !BandwidthEngine.shared.isMeasuring {
                                     let evalMap = BandwidthEngine.evaluateBatch(
-                                        links: Array(partialLinks.prefix(10)),
+                                        links: Array(partialLinks.prefix(15)),
                                         bandwidthMbps: liveBw,
                                         isDebridMode: isDebrid,
                                         runtimeSecs: runtimeSecs,
                                         targetTitle: item.title,
                                         targetYear: item.releaseYear
                                     )
-                                    let hasFastWinner = partialLinks.prefix(10).contains { link in
-                                        guard let ev = evalMap[link.id], ev.safeForAutoPlay else { return false }
-                                        return isDebrid ? (link.isCached || (link.seeds ?? 0) >= 20) : ((link.seeds ?? 0) >= 15)
-                                    }
-                                    if hasFastWinner {
+                                    let hasQuorumWinner: Bool = {
+                                        if isDebrid {
+                                            let hasCachedFit = partialLinks.prefix(15).contains { link in
+                                                link.isCached && (evalMap[link.id]?.safeForAutoPlay == true)
+                                            }
+                                            if hasCachedFit { return true }
+                                            return batchCount >= 2 && partialLinks.count >= 15 && partialLinks.prefix(15).contains {
+                                                (evalMap[$0.id]?.safeForAutoPlay == true) && ($0.seeds ?? 0) >= 20
+                                            }
+                                        } else {
+                                            guard batchCount >= 2 && partialLinks.count >= 12 else { return false }
+                                            return partialLinks.prefix(15).contains { link in
+                                                (evalMap[link.id]?.safeForAutoPlay == true) && (link.seeds ?? 0) >= 20
+                                            }
+                                        }
+                                    }()
+                                    if hasQuorumWinner {
                                         quorumTimerTask = Task { @MainActor in
-                                            try? await Task.sleep(nanoseconds: 450_000_000)
+                                            try? await Task.sleep(nanoseconds: 1_100_000_000)
                                             if !didEarlyLaunch, let cont = quorumContinuation {
                                                 didEarlyLaunch = true
                                                 quorumContinuation = nil
@@ -580,6 +595,7 @@ final class PlaybackCoordinator: ObservableObject {
             print("[PlaybackCoordinator] Resolved stream via fallback: \(resolvedLink.title) (net=\(Int(liveMbps)) Mbps)")
 
             self.preparingStage = .openingPlayer
+            self.selectedResolvedLinkID = resolvedLink.id
             self.selectedStreamURL = url
             withAnimation(.easeInOut(duration: 0.3)) {
                 self.showPlayer = true
@@ -609,7 +625,7 @@ final class PlaybackCoordinator: ObservableObject {
             self.preparingStreamSubtitle = "Resolving \(link.resolutionBadge) stream via \(link.source)…"
         }
         do {
-            let (url, _) = try await AggregatorService().resolveStreamURLWithFallback(
+            let (url, resolvedLink) = try await AggregatorService().resolveStreamURLWithFallback(
                 startingLink: link,
                 allLinks: scrapedLinks,
                 runtimeSecs: runtimeSecs
@@ -617,6 +633,7 @@ final class PlaybackCoordinator: ObservableObject {
             isFetchingStreams = false
 
             self.preparingStage = .openingPlayer
+            self.selectedResolvedLinkID = resolvedLink.id
             self.selectedStreamURL = url
             withAnimation(.easeInOut(duration: 0.3)) {
                 self.showPlayer = true

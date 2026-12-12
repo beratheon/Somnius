@@ -416,11 +416,6 @@ class AggregatorService {
             return url
         }
 
-        var req = URLRequest(url: url)
-        req.httpMethod = "HEAD"
-        req.timeoutInterval = 1.8
-        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
-
         final class RedirectDetector: NSObject, URLSessionTaskDelegate {
             var finalURL: URL?
             func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
@@ -429,54 +424,48 @@ class AggregatorService {
             }
         }
 
+        // Single ranged GET (5.5s timeout): avoids HEAD stalls on Debrid proxies (Torrentio/Comet)
+        // while immediately capturing 302 Location redirects to CDN download URLs.
         let detector = RedirectDetector()
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 1.8
+        cfg.timeoutIntervalForRequest = 5.5
+        cfg.timeoutIntervalForResource = 6.5
         let session = URLSession(configuration: cfg, delegate: detector, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
 
+        var getReq = URLRequest(url: url)
+        getReq.httpMethod = "GET"
+        getReq.timeoutInterval = 5.5
+        getReq.setValue("bytes=0-1023", forHTTPHeaderField: "Range")
+        getReq.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
+
         var finalCandidate: URL? = nil
         do {
-            let (_, resp) = try await session.data(for: req)
+            let (probeData, resp) = try await session.data(for: getReq)
             if let http = resp as? HTTPURLResponse {
-                // Reject HTML challenge/error pages masquerading as HTTP 200 streams!
-                let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-                if contentType.contains("text/html") && detector.finalURL == nil {
-                    print("[Aggregator] Rejected HTML error/challenge page pretending to be stream: \(url.absoluteString)")
-                    return nil
-                }
                 if let target = detector.finalURL {
                     finalCandidate = target
-                } else if (200...399).contains(http.statusCode) {
-                    finalCandidate = url
-                }
-            }
-        } catch {
-            var getReq = URLRequest(url: url)
-            getReq.httpMethod = "GET"
-            getReq.timeoutInterval = 1.8
-            getReq.setValue("bytes=0-16383", forHTTPHeaderField: "Range")
-            getReq.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
-            do {
-                let (probeData, resp) = try await session.data(for: getReq)
-                if let http = resp as? HTTPURLResponse {
+                } else {
                     let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-                    if contentType.contains("text/html") && detector.finalURL == nil {
+                    if contentType.contains("text/html") {
+                        print("[Aggregator] Rejected HTML error/challenge page pretending to be stream: \(url.absoluteString)")
                         return nil
                     }
-                    // Sniff first bytes for HTML tags if Content-Type was omitted
-                    if detector.finalURL == nil,
-                       let headStr = String(data: probeData.prefix(64), encoding: .utf8)?.lowercased(),
+                    if let headStr = String(data: probeData.prefix(64), encoding: .utf8)?.lowercased(),
                        (headStr.contains("<!doctype html") || headStr.contains("<html")) {
                         return nil
                     }
-                    if let target = detector.finalURL {
-                        finalCandidate = target
-                    } else if (200...399).contains(http.statusCode) {
+                    if (200...399).contains(http.statusCode) {
                         finalCandidate = url
+                    } else {
+                        return nil
                     }
                 }
-            } catch {
+            }
+        } catch {
+            if let target = detector.finalURL {
+                finalCandidate = target
+            } else {
                 return nil
             }
         }

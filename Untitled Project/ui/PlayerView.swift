@@ -458,6 +458,7 @@ struct PlayerView: View {
     var currentSeason: Int? = nil
     var currentEpisode: Int? = nil
     var initialLinks: [AggregatedLink] = []
+    var initialActiveLinkID: String? = nil
     var onDismiss: () -> Void
     var onReturnHome: (() -> Void)? = nil
     var onSelectRecommendation: ((MediaItem) -> Void)? = nil
@@ -468,6 +469,7 @@ struct PlayerView: View {
         currentSeason: Int? = nil,
         currentEpisode: Int? = nil,
         initialLinks: [AggregatedLink] = [],
+        initialActiveLinkID: String? = nil,
         onDismiss: @escaping () -> Void,
         onReturnHome: (() -> Void)? = nil,
         onSelectRecommendation: ((MediaItem) -> Void)? = nil
@@ -477,6 +479,7 @@ struct PlayerView: View {
         self.currentSeason = currentSeason
         self.currentEpisode = currentEpisode
         self.initialLinks = initialLinks
+        self.initialActiveLinkID = initialActiveLinkID
         self.onDismiss = onDismiss
         self.onReturnHome = onReturnHome
         self.onSelectRecommendation = onSelectRecommendation
@@ -490,6 +493,8 @@ struct PlayerView: View {
     @State private var failedLinkIDs: Set<String> = []
     @State private var failedStreamURLs: Set<String> = []
     @State private var isSkippingFakeStream: Bool = false
+    @State private var isAutoSwitching: Bool = false
+    @State private var autoFailoverAttempts: Int = 0
 
     @State private var isPlaying: Bool = false
     @State private var currentTime: Double = 0
@@ -2117,7 +2122,20 @@ struct PlayerView: View {
             self.syncAudioAndSubtitleTracks()
         }
         .onReceive(ksEngine.$playbackError) { err in
-            if let err = err {
+            guard let err = err, !err.isEmpty else { return }
+            if self.isAutoSwitching { return }
+            if let curr = self.currentActiveLinkID {
+                self.failedLinkIDs.insert(curr)
+            }
+            if let direct = (self.activeStreamURL ?? self.streamURL)?.absoluteString {
+                self.failedStreamURLs.insert(direct)
+            }
+            let hasMore = self.availableStreamLinks.contains { !self.failedLinkIDs.contains($0.id) && $0.id != self.currentActiveLinkID }
+            if hasMore && self.autoFailoverAttempts < 5 {
+                self.stallSecondsCount = 0
+                self.autoPlayNextBestLink(preferLighterBitrate: false, isAutomatic: true)
+            } else {
+                self.isBuffering = false
                 self.playbackError = err
                 self.showPlaybackErrorSheet = true
             }
@@ -2140,7 +2158,7 @@ struct PlayerView: View {
             if let e = currentEpisode { playingEpisodeNumber = e }
             if !initialLinks.isEmpty {
                 availableStreamLinks = initialLinks
-                currentActiveLinkID = initialLinks.first?.id
+                currentActiveLinkID = initialActiveLinkID ?? initialLinks.first?.id
             } else {
                 loadAvailableSources()
             }
@@ -2289,6 +2307,10 @@ struct PlayerView: View {
         var lastRecordedTime: Double = -1
         stallTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
             DispatchQueue.main.async {
+                // Never run watchdog while a stream switch is already resolving, or while error/sources sheet is open
+                if self.isAutoSwitching || self.showPlaybackErrorSheet || self.showSourcesDrawer || self.playbackError != nil {
+                    return
+                }
                 // If user intentionally paused playback after video has already started playing, don't trigger watchdog
                 if !self.isPlaying && !self.isBuffering && self.currentTime > 0 {
                     return
@@ -2300,19 +2322,22 @@ struct PlayerView: View {
                         self.isBuffering = false
                     }
                     self.stallSecondsCount = 0
+                    if self.currentTime > 2.0 {
+                        self.autoFailoverAttempts = 0
+                    }
                     return
                 }
 
-                // If playback is stalled (buffering or hasn't started playing within 7s)
+                // If playback is stalled (buffering or waiting for initial frame)
                 if self.isBuffering || self.currentTime == 0 {
                     self.stallSecondsCount += 1.0
                     if self.currentTime > 0 {
-                        // Mid-playback stall: soft kick at 3s, automatic self-healing switch at 6s!
-                        if self.stallSecondsCount == 3.0 {
-                            print("[StallWatchdog] Soft kick after 3s")
+                        // Mid-playback stall: soft kick at 4s, lighter-bitrate adaptation at 9s
+                        if self.stallSecondsCount == 4.0 {
+                            print("[StallWatchdog] Soft kick after 4s")
                             self.ksEngine.play()
-                        } else if self.stallSecondsCount >= 6.0 {
-                            print("[StallWatchdog] Mid-playback stall (6s). Stepping to faster/lighter source...")
+                        } else if self.stallSecondsCount >= 9.0 {
+                            print("[StallWatchdog] Mid-playback stall (9s). Stepping to faster/lighter source...")
                             if let curr = self.currentActiveLinkID {
                                 self.failedLinkIDs.insert(curr)
                             }
@@ -2322,12 +2347,14 @@ struct PlayerView: View {
                             self.stallSecondsCount = 0
                             self.ksEngine.pause()
                             self.showToast("Adapting to a faster stream…")
-                            self.autoPlayNextBestLink(preferLighterBitrate: true)
+                            self.autoPlayNextBestLink(preferLighterBitrate: true, isAutomatic: true)
                         }
                     } else {
-                        // Initial buffering before playback has started — crisp 4.5s failover!
-                        if self.stallSecondsCount >= 4.5 {
-                            print("[StallWatchdog] Initial buffer timeout (4.5s). Switching to faster source...")
+                        // Initial connect timeout: 12s for Debrid CDN, 20s for Debridless P2P peer discovery!
+                        // Never poison bandwidth ceiling on an initial mirror timeout (preferLighterBitrate: false).
+                        let initialLimit: Double = Config.isDebridMode ? 12.0 : 20.0
+                        if self.stallSecondsCount >= initialLimit {
+                            print("[StallWatchdog] Initial buffer timeout (\(Int(initialLimit))s). Switching to next best source...")
                             if let curr = self.currentActiveLinkID {
                                 self.failedLinkIDs.insert(curr)
                             }
@@ -2336,8 +2363,8 @@ struct PlayerView: View {
                             }
                             self.stallSecondsCount = 0
                             self.ksEngine.pause()
-                            self.showToast("Source slow — switching to faster mirror…")
-                            self.autoPlayNextBestLink(preferLighterBitrate: true)
+                            self.showToast("Source slow — trying next best mirror…")
+                            self.autoPlayNextBestLink(preferLighterBitrate: false, isAutomatic: true)
                         }
                     }
                 } else {
@@ -2801,12 +2828,29 @@ struct PlayerView: View {
         }
     }
 
-    private func autoPlayNextBestLink(preferLighterBitrate: Bool = false) {
+    private func autoPlayNextBestLink(preferLighterBitrate: Bool = false, isAutomatic: Bool = false) {
+        if isAutoSwitching { return }
+        if isAutomatic && autoFailoverAttempts >= 5 {
+            self.isBuffering = false
+            self.playbackError = "Tried 5 sources without playback starting. Pick another source from Sources or check your add-on / Debrid status."
+            self.showPlaybackErrorSheet = true
+            return
+        }
+
+        isAutoSwitching = true
+        if isAutomatic {
+            autoFailoverAttempts += 1
+        } else {
+            autoFailoverAttempts = 0
+        }
+        stallSecondsCount = 0
+
         let savedTime = currentTime
         showToast(preferLighterBitrate ? "Switching to faster stream…" : "Finding best working stream…")
         withAnimation { 
             showSourcesDrawer = false
             showPlaybackErrorSheet = false
+            playbackError = nil
         }
 
         Task {
@@ -2830,8 +2874,9 @@ struct PlayerView: View {
                 let stalledGB = stalledLink?.sizeInGigabytes ?? 0
                 let runtimeSecs = self.mediaItem?.estimatedRuntimeSeconds ?? 7080.0
 
-                // Feed real-time playback stall telemetry into BandwidthEngine so failover AND next Play adapt immediately!
-                if preferLighterBitrate {
+                // Only feed real mid-playback throughput stalls (savedTime > 12s) into BandwidthEngine —
+                // NEVER poison 500 Mbps connections because one mirror failed to connect at 00:00!
+                if preferLighterBitrate && savedTime > 12.0 {
                     let liveStats = await self.ksEngine.fetchLiveStats()
                     let sizeEstMbps: Double = stalledGB > 0.1 ? (stalledGB * 8192.0) / max(600.0, runtimeSecs) : 0
                     let peakBitrate = max(liveStats.bitrateMbps, sizeEstMbps)
@@ -2848,10 +2893,9 @@ struct PlayerView: View {
                     return true
                 }
 
-                // When recovering from a real throughput stall, prefer lighter streams (< 12 GB or < 65% of stalled size)
-                // and different providers so playback heals cleanly on weak OR strong connections!
-                if preferLighterBitrate && !candidates.isEmpty {
-                    let targetMaxGB = stalledGB > 6.0 ? min(12.0, stalledGB * 0.65) : 10.0
+                // When recovering from a real mid-playback throughput stall, prefer lighter streams
+                if preferLighterBitrate && savedTime > 12.0 && !candidates.isEmpty {
+                    let targetMaxGB = stalledGB > 6.0 ? min(14.0, stalledGB * 0.70) : 10.0
                     let lighter = candidates.filter { link in
                         if let gb = link.sizeInGigabytes, gb > 0 {
                             return gb <= targetMaxGB
@@ -2863,14 +2907,18 @@ struct PlayerView: View {
                     }
                 }
 
-                if candidates.isEmpty {
-                    candidates = self.availableStreamLinks.filter { link in
-                        if self.failedLinkIDs.contains(link.id) { return false }
-                        return true
+                guard !candidates.isEmpty else {
+                    await MainActor.run {
+                        self.isAutoSwitching = false
+                        self.isBuffering = false
+                        self.isSkippingFakeStream = false
+                        self.playbackError = "No remaining working sources found for this title."
+                        self.showPlaybackErrorSheet = true
                     }
+                    return
                 }
 
-                let adaptiveCap: Double? = preferLighterBitrate ? (stalledGB > 6.0 ? min(12.0, stalledGB * 0.65) : 10.0) : nil
+                let adaptiveCap: Double? = (preferLighterBitrate && savedTime > 12.0) ? (stalledGB > 6.0 ? min(14.0, stalledGB * 0.70) : 10.0) : nil
                 guard let firstChoice = AggregatedLink.selectBestStream(
                     from: candidates,
                     maxGbSize: adaptiveCap,
@@ -2879,6 +2927,7 @@ struct PlayerView: View {
                     runtimeSecs: runtimeSecs
                 ) ?? candidates.first else {
                     await MainActor.run {
+                        self.isAutoSwitching = false
                         self.isBuffering = false
                         self.showToast("No playable media sources available for this title.")
                         self.isSkippingFakeStream = false
@@ -2892,10 +2941,17 @@ struct PlayerView: View {
                     runtimeSecs: runtimeSecs
                 )
                 await MainActor.run {
-                    guard self.mediaItem != nil else { return }
+                    guard self.mediaItem != nil else {
+                        self.isAutoSwitching = false
+                        return
+                    }
                     self.currentActiveLinkID = pickedLink.id
                     self.activeStreamURL = newURL
+                    self.stallSecondsCount = 0
+                    self.isBuffering = true
+                    self.playbackError = nil
                     self.isSkippingFakeStream = false
+                    self.isAutoSwitching = false
                     self.ksEngine.loadStream(url: newURL, startTime: savedTime)
                     self.ksEngine.play()
                     let sz = pickedLink.sizeString != nil ? " • \(pickedLink.sizeString!)" : ""
@@ -2903,8 +2959,11 @@ struct PlayerView: View {
                 }
             } catch {
                 await MainActor.run {
+                    self.isAutoSwitching = false
+                    self.isBuffering = false
                     self.isSkippingFakeStream = false
-                    self.showToast("Auto-play failed: \(error.localizedDescription)")
+                    self.playbackError = "Auto-play failed: \(error.localizedDescription)"
+                    self.showPlaybackErrorSheet = true
                 }
             }
         }

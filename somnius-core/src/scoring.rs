@@ -180,21 +180,29 @@ pub fn evaluate_stream(input: &SomniusStreamInput, cfg: &SomniusScoringConfig) -
             score += seed_boost.min(18_000);
         }
     } else {
-        // Debridless P2P mode: Seeder-to-Size Swarm Velocity is king for fast startup!
+        // Debridless P2P mode: balance fast healthy swarms with real picture quality.
+        // Never let tiny 1.4 GB rips crush well-seeded (>= 20) 4K/FHD streams that already fit the line!
         if input.seeds <= 0 {
             score -= 120_000;
         } else {
-            let effective_size = input.size_gb.max(1.2);
-            let velocity = ((input.seeds as f64 + 1.0).log2() * 9_500.0) / effective_size.powf(0.38);
-            score += (velocity as i64).min(85_000);
-
-            // Extra fast-start boost for healthy swarms (>= 40 seeders)
-            if input.seeds >= 40 {
-                score += 14_000;
-            } else if input.seeds >= 15 {
-                score += 7_000;
-            } else if input.seeds < 5 {
-                score -= 22_000;
+            let seed_log = (input.seeds as f64 + 1.0).log2();
+            if matches!(fit, BandwidthFitTier::Silk | BandwidthFitTier::Comfortable) && input.seeds >= 20 {
+                // Healthy swarm that fits the user's connection: reward seeder depth gently without punishing quality size
+                let seed_score = (seed_log * 4_200.0) as i64;
+                score += seed_score.min(34_000);
+                if input.seeds >= 40 {
+                    score += 8_000;
+                }
+            } else {
+                // Low-seeder or tight swarm: prioritize faster seeder-to-size velocity so playback still starts cleanly
+                let effective_size = input.size_gb.max(1.5);
+                let velocity = (seed_log * 6_500.0) / effective_size.powf(0.22);
+                score += (velocity as i64).min(36_000);
+                if input.seeds < 5 {
+                    score -= 26_000;
+                } else if input.seeds < 15 {
+                    score -= 8_000;
+                }
             }
         }
     }
