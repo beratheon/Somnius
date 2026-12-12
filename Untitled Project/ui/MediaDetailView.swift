@@ -51,6 +51,7 @@ struct MediaDetailView: View {
     @State private var movieExtrasScrollTarget: String? = nil
 
     @ObservedObject private var watchlistManager = WatchlistManager.shared
+    @ObservedObject private var playbackCoordinator = PlaybackCoordinator.shared
     @State private var showDownloadSourcesModal: Bool = false
     @State private var downloadSources: [AggregatedLink] = []
     @State private var isLoadingDownloadSources: Bool = false
@@ -66,9 +67,10 @@ struct MediaDetailView: View {
         self.onPlay = onPlay
         self.onShowSources = onShowSources
         self.onDismiss = onDismiss
-        let initialLogo = item.initialLogoURL
+        let cachedDetails = TMDBService.cachedMediaDetails(id: item.id, imdbID: item.imdbID, type: item.type)
+        let initialLogo = cachedDetails?.logoURL ?? item.initialLogoURL
         self._logoURL = State(initialValue: initialLogo)
-        self._isLoadingLogo = State(initialValue: initialLogo == nil)
+        self._isLoadingLogo = State(initialValue: initialLogo == nil && cachedDetails == nil)
     }
 
     var body: some View {
@@ -90,7 +92,7 @@ struct MediaDetailView: View {
 
                             // 1. Hero Backdrop Header (High-Resolution Art & Poster Banner)
                         ZStack(alignment: .bottomLeading) {
-                            CachedImage(url: currentItem.backdropUrl ?? currentItem.posterUrl, maxPixel: 2800)
+                            CachedImage(url: currentItem.backdropUrl ?? currentItem.posterUrl, maxPixel: 1600)
                                 .frame(maxWidth: .infinity)
                                 .frame(height: 580)
                                 .clipped()
@@ -134,7 +136,7 @@ struct MediaDetailView: View {
                             VStack(alignment: .leading, spacing: 14) {
                                 // Original Title Logo Art (Never flash classic text title on poster click)
                                 if let logo = logoURL {
-                                    CachedImage(url: logo, maxPixel: 2000, contentMode: .fit, transparentBackground: true)
+                                    CachedImage(url: logo, maxPixel: 1000, contentMode: .fit, transparentBackground: true)
                                         .frame(maxWidth: 850, maxHeight: 220, alignment: .leading)
                                         .shadow(color: .black.opacity(0.85), radius: 14, x: 0, y: 6)
                                         .padding(.bottom, 2)
@@ -199,6 +201,50 @@ struct MediaDetailView: View {
                                                 .clipShape(RoundedRectangle(cornerRadius: 3.5, style: .continuous))
                                         }
                                     }
+
+                                    // Live Letterboxd Personal Badge (Watched + Your ★ Rating + ♥ Like)
+                                    if currentItem.type == .movie, let lbEntry = LetterboxdImportEngine.shared.letterboxdEntry(for: currentItem) {
+                                        HStack(spacing: 6) {
+                                            HStack(spacing: 2.5) {
+                                                Circle().fill(Color(red: 1.0, green: 0.50, blue: 0.0)).frame(width: 5.5, height: 5.5)
+                                                Circle().fill(Color(red: 0.0, green: 0.88, blue: 0.33)).frame(width: 5.5, height: 5.5)
+                                                Circle().fill(Color(red: 0.25, green: 0.74, blue: 0.96)).frame(width: 5.5, height: 5.5)
+                                            }
+                                            if let r = lbEntry.rating, r > 0 {
+                                                Text(LetterboxdImportEngine.formattedStars(r))
+                                                    .font(.system(size: 12, weight: .bold))
+                                                    .foregroundColor(SoftTone.sage.color)
+                                            } else {
+                                                Text("Watched")
+                                                    .font(.system(size: 11, weight: .bold))
+                                                    .foregroundColor(SoftTone.sage.color)
+                                            }
+                                            if lbEntry.isLiked {
+                                                Image(systemName: "heart.fill")
+                                                    .font(.system(size: 10, weight: .bold))
+                                                    .foregroundColor(Color(red: 1.0, green: 0.48, blue: 0.35))
+                                            }
+                                        }
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 3.5)
+                                        .background(Color.black.opacity(0.55))
+                                        .clipShape(Capsule())
+                                        .overlay(Capsule().stroke(SoftTone.sage.color.opacity(0.38), lineWidth: 0.8))
+                                    } else if currentItem.type == .movie && LetterboxdImportEngine.shared.isWatchlistedOnLetterboxd(currentItem) {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: "bookmark.fill")
+                                                .font(.system(size: 10))
+                                                .foregroundColor(SoftTone.sand.color)
+                                            Text("On Letterboxd Watchlist")
+                                                .font(.system(size: 11, weight: .semibold))
+                                                .foregroundColor(SoftTone.sand.color)
+                                        }
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 3.5)
+                                        .background(SoftTone.sand.color.opacity(0.14))
+                                        .clipShape(Capsule())
+                                        .overlay(Capsule().stroke(SoftTone.sand.color.opacity(0.32), lineWidth: 0.8))
+                                    }
                                 }
 
                                 // Director Badge / Link (Clickable to see Director's Filmography)
@@ -241,22 +287,53 @@ struct MediaDetailView: View {
                                         let historyItem = watchlistManager.history.first(where: { $0.mediaItem.id == currentItem.id })
                                         let hasWatchedProgress = (historyItem != nil && historyItem!.progressSeconds > 10)
                                         let shouldShowContinue = inWatchlist && hasWatchedProgress
+                                        let targetPlaySeason: Int? = shouldShowContinue
+                                            ? (historyItem?.seasonNumber ?? (currentItem.type == .series ? selectedSeason : nil))
+                                            : (currentItem.type == .series ? selectedSeason : nil)
+                                        let targetPlayEpisode: Int? = shouldShowContinue
+                                            ? (historyItem?.episodeNumber ?? (currentItem.type == .series ? 1 : nil))
+                                            : (currentItem.type == .series ? 1 : nil)
+                                        let warmStatus = playbackCoordinator.statusFor(item: currentItem, season: targetPlaySeason, episode: targetPlayEpisode)
 
                                         Button(action: {
-                                            if shouldShowContinue, let hist = historyItem {
-                                                onPlay(currentItem, hist.seasonNumber ?? (currentItem.type == .series ? selectedSeason : nil), hist.episodeNumber ?? (currentItem.type == .series ? 1 : nil))
-                                            } else {
-                                                onPlay(currentItem, currentItem.type == .series ? selectedSeason : nil, currentItem.type == .series ? 1 : nil)
-                                            }
+                                            onPlay(currentItem, targetPlaySeason, targetPlayEpisode)
                                         }) {
                                             HStack(spacing: 8) {
                                                 Image(systemName: shouldShowContinue ? "arrow.clockwise.circle.fill" : "play.fill")
                                                     .font(.system(size: 14, weight: .bold))
                                                 Text(shouldShowContinue ? "Continue" : "Play")
                                                     .font(.system(size: 14, weight: .bold))
+
+                                                if case .ready(_, let bestBadge, let hasInstant) = warmStatus {
+                                                    HStack(spacing: 4) {
+                                                        Circle()
+                                                            .fill(hasInstant ? Color(red: 0.16, green: 0.72, blue: 0.42) : Color.black.opacity(0.45))
+                                                            .frame(width: 6, height: 6)
+                                                        Text(bestBadge)
+                                                            .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                                                    }
+                                                    .padding(.horizontal, 7)
+                                                    .padding(.vertical, 2.5)
+                                                    .background(Color.black.opacity(0.10))
+                                                    .clipShape(Capsule())
+                                                } else if case .warming(let foundCount) = warmStatus {
+                                                    HStack(spacing: 4) {
+                                                        ProgressView()
+                                                            .controlSize(.mini)
+                                                            .scaleEffect(0.65)
+                                                        if foundCount > 0 {
+                                                            Text("\(foundCount)")
+                                                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                                        }
+                                                    }
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color.black.opacity(0.08))
+                                                    .clipShape(Capsule())
+                                                }
                                             }
                                             .foregroundColor(.black)
-                                            .padding(.horizontal, 28)
+                                            .padding(.horizontal, 26)
                                             .padding(.vertical, 12)
                                             .background(Color.white)
                                             .clipShape(Capsule())
@@ -264,7 +341,7 @@ struct MediaDetailView: View {
                                         .buttonStyle(PlainButtonStyle())
                                         .modifier(ShiningRisingModifier(tintColor: .white, isWhitePlayButton: true))
 
-                                        // Watchlist Button
+                                         // Watchlist Button
                                         let isSaved = watchlistManager.isWatchlisted(id: currentItem.id)
                                         Button(action: {
                                             withAnimation(.easeInOut(duration: 0.2)) {
@@ -1354,9 +1431,12 @@ struct MediaDetailView: View {
                             self.logoURL = newLogo
                             self.isLoadingLogo = false
                         }
+                        self.triggerPrewarm()
                     }
                 }
             }
+        } else {
+            triggerPrewarm()
         }
 
         if currentItem.type == .series {
@@ -1369,6 +1449,13 @@ struct MediaDetailView: View {
         fetchExtras()
         fetchSimilar()
         fetchRecommendationsList()
+    }
+
+    private func triggerPrewarm() {
+        let hist = watchlistManager.history.first(where: { $0.mediaItem.id == currentItem.id })
+        let s: Int? = currentItem.type == .series ? (hist?.seasonNumber ?? selectedSeason) : nil
+        let e: Int? = currentItem.type == .series ? (hist?.episodeNumber ?? 1) : nil
+        playbackCoordinator.prewarmMediaItem(currentItem, season: s, episode: e)
     }
 
     private func handleBackAction() {

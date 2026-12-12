@@ -503,6 +503,11 @@ struct PlayerView: View {
     // Buffer stall detection & recovery
     @State private var isBuffering: Bool = true
     @State private var selectedScaleMode: VideoScaleMode = .fit
+    @State private var selectedPicturePreset: CinemaPicturePreset = .reference
+    @State private var selectedAudioDynamics: AudioDynamicsMode = .original
+    @State private var showCinemaStatsHUD: Bool = false
+    @State private var liveStats: CinemaStreamStats? = nil
+    @State private var volumeBoostEnabled: Bool = false
     @State private var stallSecondsCount: Double = 0
     @State private var stallTimer: Timer? = nil
     @State private var cancellables = Set<AnyCancellable>()
@@ -1684,6 +1689,16 @@ struct PlayerView: View {
                                 Text("(-\(formatTime(duration - currentTime)))")
                                     .font(.system(size: 11, weight: .regular, design: .monospaced))
                                     .foregroundColor(.white.opacity(0.4))
+
+                                let remainingRealSec = max(0, (duration - currentTime) / max(0.25, playbackSpeed))
+                                if remainingRealSec > 30 {
+                                    Text("·")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(.white.opacity(0.28))
+                                    Text("Ends \(formattedClock(addingSeconds: remainingRealSec))")
+                                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                        .foregroundColor(SoftTone.sand.color.opacity(0.82))
+                                }
                             }
                         }
 
@@ -1704,6 +1719,97 @@ struct PlayerView: View {
                                 .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.8))
                         }
                         .buttonStyle(.plain)
+
+                        // Cinema Picture & Sound Studio Menu (Presets, Night Mode, Dialogue Clarity, Stats)
+                        Menu {
+                            Section("Picture Grade") {
+                                ForEach(CinemaPicturePreset.allCases) { preset in
+                                    Button(action: {
+                                        userInteracted()
+                                        selectedPicturePreset = preset
+                                        ksEngine.applyPicturePreset(preset)
+                                        showToast("Picture: \(preset.rawValue)")
+                                    }) {
+                                        HStack {
+                                            Text(preset.rawValue)
+                                            if selectedPicturePreset == preset {
+                                                Image(systemName: "checkmark")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Section("Audio Dynamics") {
+                                ForEach(AudioDynamicsMode.allCases) { mode in
+                                    Button(action: {
+                                        userInteracted()
+                                        selectedAudioDynamics = mode
+                                        ksEngine.applyAudioDynamics(mode)
+                                        showToast("Sound: \(mode.rawValue)")
+                                    }) {
+                                        HStack {
+                                            Text(mode.rawValue)
+                                            if selectedAudioDynamics == mode {
+                                                Image(systemName: "checkmark")
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Button(action: {
+                                    userInteracted()
+                                    volumeBoostEnabled.toggle()
+                                    let targetVol = volumeBoostEnabled ? 1.45 : min(1.0, volume)
+                                    volume = targetVol
+                                    ksEngine.setVolume(targetVol)
+                                    showToast(volumeBoostEnabled ? "Volume Boost: 145%" : "Volume Boost: Off")
+                                }) {
+                                    HStack {
+                                        Text("Volume Boost (145%)")
+                                        if volumeBoostEnabled {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+
+                            Section("Diagnostics & Precision") {
+                                Button(action: {
+                                    userInteracted()
+                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                        showCinemaStatsHUD.toggle()
+                                    }
+                                }) {
+                                    HStack {
+                                        Text("Cinema Telemetry HUD (I)")
+                                        if showCinemaStatsHUD {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                                Button("Step Forward 1 Frame (.)") {
+                                    userInteracted()
+                                    ksEngine.stepFrameForward()
+                                }
+                                Button("Step Back 1 Frame (,)") {
+                                    userInteracted()
+                                    ksEngine.stepFrameBackward()
+                                }
+                            }
+                        } label: {
+                            let isActive = selectedPicturePreset != .reference || selectedAudioDynamics != .original || volumeBoostEnabled || showCinemaStatsHUD
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(isActive ? SoftTone.sand.color : .white.opacity(0.9))
+                                .frame(width: 32, height: 32)
+                                .background(isActive ? SoftTone.sand.color.opacity(0.18) : Color.white.opacity(0.12))
+                                .clipShape(Circle())
+                                .overlay(Circle().stroke(isActive ? SoftTone.sand.color.opacity(0.45) : Color.white.opacity(0.18), lineWidth: 0.8))
+                        }
+                        .menuStyle(.borderlessButton)
+                        .buttonStyle(.plain)
+                        .help("Cinema Picture Grade, Audio Dynamics & Stats")
 
                         // Video Scale & Aspect Ratio Button
                         Menu {
@@ -1925,6 +2031,37 @@ struct PlayerView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
                 .ignoresSafeArea()
                 .zIndex(350)
+            }
+
+            // 15.5 Live Cinema Telemetry HUD (Toggled via 'I' or Studio Menu)
+            if showCinemaStatsHUD {
+                VStack {
+                    HStack {
+                        Spacer()
+                        CinemaTelemetryHUDCard(
+                            stats: liveStats,
+                            picturePreset: selectedPicturePreset,
+                            audioDynamics: selectedAudioDynamics,
+                            hdrAvailable: ksEngine.hdrAvailable,
+                            onClose: {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    showCinemaStatsHUD = false
+                                }
+                            }
+                        )
+                        .padding(.top, 76)
+                        .padding(.trailing, 24)
+                    }
+                    Spacer()
+                }
+                .transition(.opacity.combined(with: .move(edge: .trailing)))
+                .zIndex(340)
+                .task(id: showCinemaStatsHUD) {
+                    while showCinemaStatsHUD && !Task.isCancelled {
+                        liveStats = await ksEngine.fetchLiveStats()
+                        try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    }
+                }
             }
 
             // 16. "Interim somnium finit?" Exit Confirmation Modal
@@ -2170,12 +2307,12 @@ struct PlayerView: View {
                 if self.isBuffering || self.currentTime == 0 {
                     self.stallSecondsCount += 1.0
                     if self.currentTime > 0 {
-                        // Mid-playback stall
-                        if self.stallSecondsCount == 4.0 {
-                            print("[StallWatchdog] Soft kick after 4s")
+                        // Mid-playback stall: soft kick at 3s, automatic self-healing switch at 6s!
+                        if self.stallSecondsCount == 3.0 {
+                            print("[StallWatchdog] Soft kick after 3s")
                             self.ksEngine.play()
-                        } else if self.stallSecondsCount >= 10.0 {
-                            print("[StallWatchdog] Mid-playback stall (10s). Don't push hard, switching to reliable alternative...")
+                        } else if self.stallSecondsCount >= 6.0 {
+                            print("[StallWatchdog] Mid-playback stall (6s). Stepping to faster/lighter source...")
                             if let curr = self.currentActiveLinkID {
                                 self.failedLinkIDs.insert(curr)
                             }
@@ -2184,13 +2321,13 @@ struct PlayerView: View {
                             }
                             self.stallSecondsCount = 0
                             self.ksEngine.pause()
-                            self.showToast("Stream stalled. Auto-switching to reliable alternative...")
-                            self.autoPlayNextBestLink()
+                            self.showToast("Adapting to a faster stream…")
+                            self.autoPlayNextBestLink(preferLighterBitrate: true)
                         }
                     } else {
-                        // Initial buffering before playback has started - max 7s so we don't push hard or lock player
-                        if self.stallSecondsCount >= 7.0 {
-                            print("[StallWatchdog] Initial buffer timeout (7s). Switching to reliable cached candidate...")
+                        // Initial buffering before playback has started — crisp 4.5s failover!
+                        if self.stallSecondsCount >= 4.5 {
+                            print("[StallWatchdog] Initial buffer timeout (4.5s). Switching to faster source...")
                             if let curr = self.currentActiveLinkID {
                                 self.failedLinkIDs.insert(curr)
                             }
@@ -2199,8 +2336,8 @@ struct PlayerView: View {
                             }
                             self.stallSecondsCount = 0
                             self.ksEngine.pause()
-                            self.showToast("Source slow to start. Auto-switching to reliable cached stream...")
-                            self.autoPlayNextBestLink()
+                            self.showToast("Source slow — switching to faster mirror…")
+                            self.autoPlayNextBestLink(preferLighterBitrate: true)
                         }
                     }
                 } else {
@@ -2664,9 +2801,9 @@ struct PlayerView: View {
         }
     }
 
-    private func autoPlayNextBestLink() {
+    private func autoPlayNextBestLink(preferLighterBitrate: Bool = false) {
         let savedTime = currentTime
-        showToast("Finding best working stream...")
+        showToast(preferLighterBitrate ? "Switching to faster stream…" : "Finding best working stream…")
         withAnimation { 
             showSourcesDrawer = false
             showPlaybackErrorSheet = false
@@ -2674,7 +2811,6 @@ struct PlayerView: View {
 
         Task {
             do {
-                // If sources not loaded yet, fetch them now
                 if self.availableStreamLinks.isEmpty, let media = self.mediaItem {
                     let links = (try? await self.aggregatorService.fetchBestLinks(
                         tmdbID: media.id,
@@ -2690,15 +2826,43 @@ struct PlayerView: View {
                     }
                 }
 
+                let stalledLink = self.availableStreamLinks.first(where: { $0.id == self.currentActiveLinkID })
+                let stalledGB = stalledLink?.sizeInGigabytes ?? 0
+                let runtimeSecs = self.mediaItem?.estimatedRuntimeSeconds ?? 7080.0
+
+                // Feed real-time playback stall telemetry into BandwidthEngine so failover AND next Play adapt immediately!
+                if preferLighterBitrate {
+                    let liveStats = await self.ksEngine.fetchLiveStats()
+                    let sizeEstMbps: Double = stalledGB > 0.1 ? (stalledGB * 8192.0) / max(600.0, runtimeSecs) : 0
+                    let peakBitrate = max(liveStats.bitrateMbps, sizeEstMbps)
+                    let stalledMbps: Double? = peakBitrate > 1.0 ? peakBitrate : nil
+                    await MainActor.run {
+                        BandwidthEngine.shared.observePlaybackStall(streamMbps: stalledMbps, deliveredMbps: nil)
+                    }
+                }
+
                 var candidates = self.availableStreamLinks.filter { link in
-                    // Filter out already failed link IDs or current link
                     if self.failedLinkIDs.contains(link.id) { return false }
                     if let cur = self.currentActiveLinkID, link.id == cur { return false }
                     if let direct = link.url?.absoluteString, self.failedStreamURLs.contains(direct) { return false }
                     return true
                 }
 
-                // If all candidate streams were filtered, fallback to remaining un-failed candidates
+                // When recovering from a real throughput stall, prefer lighter streams (< 12 GB or < 65% of stalled size)
+                // and different providers so playback heals cleanly on weak OR strong connections!
+                if preferLighterBitrate && !candidates.isEmpty {
+                    let targetMaxGB = stalledGB > 6.0 ? min(12.0, stalledGB * 0.65) : 10.0
+                    let lighter = candidates.filter { link in
+                        if let gb = link.sizeInGigabytes, gb > 0 {
+                            return gb <= targetMaxGB
+                        }
+                        return link.quality != "4K"
+                    }
+                    if !lighter.isEmpty {
+                        candidates = lighter
+                    }
+                }
+
                 if candidates.isEmpty {
                     candidates = self.availableStreamLinks.filter { link in
                         if self.failedLinkIDs.contains(link.id) { return false }
@@ -2706,10 +2870,13 @@ struct PlayerView: View {
                     }
                 }
 
+                let adaptiveCap: Double? = preferLighterBitrate ? (stalledGB > 6.0 ? min(12.0, stalledGB * 0.65) : 10.0) : nil
                 guard let firstChoice = AggregatedLink.selectBestStream(
                     from: candidates,
+                    maxGbSize: adaptiveCap,
                     targetTitle: self.mediaItem?.title,
-                    targetYear: self.mediaItem?.releaseYear
+                    targetYear: self.mediaItem?.releaseYear,
+                    runtimeSecs: runtimeSecs
                 ) ?? candidates.first else {
                     await MainActor.run {
                         self.isBuffering = false
@@ -2719,7 +2886,11 @@ struct PlayerView: View {
                     return
                 }
 
-                let (newURL, pickedLink) = try await self.aggregatorService.resolveStreamURLWithFallback(startingLink: firstChoice, allLinks: candidates)
+                let (newURL, pickedLink) = try await self.aggregatorService.resolveStreamURLWithFallback(
+                    startingLink: firstChoice,
+                    allLinks: candidates,
+                    runtimeSecs: runtimeSecs
+                )
                 await MainActor.run {
                     guard self.mediaItem != nil else { return }
                     self.currentActiveLinkID = pickedLink.id
@@ -3113,6 +3284,19 @@ struct PlayerView: View {
                 return nil
             case 35: // 'P' - Picture in Picture
                 self.ksEngine.togglePiP()
+                return nil
+            case 34: // 'I' - Toggle Live Cinema Telemetry HUD
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    self.showCinemaStatsHUD.toggle()
+                }
+                return nil
+            case 47: // '.' - Precision Frame Step Forward
+                self.ksEngine.stepFrameForward()
+                self.showToast("Frame +1")
+                return nil
+            case 43: // ',' - Precision Frame Step Backward
+                self.ksEngine.stepFrameBackward()
+                self.showToast("Frame -1")
                 return nil
             case 53: // Esc
                 if let window = NSApp.keyWindow, window.styleMask.contains(.fullScreen) {
@@ -4228,7 +4412,7 @@ struct PlayerView: View {
                                 exitPlayerAndOpenDetails(rec)
                             }) {
                                 VStack(alignment: .leading, spacing: 6) {
-                                    CachedImage(url: rec.posterUrl, fallbackURL: rec.posterURL, maxPixel: 360)
+                                    UniversalPosterImage(item: rec, maxPixel: 360)
                                         .aspectRatio(2/3, contentMode: .fill)
                                         .frame(width: 112, height: 166)
                                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -4571,5 +4755,12 @@ struct PlayerView: View {
         } else {
             return String(format: "%02d:%02d", mins, secs)
         }
+    }
+
+    private func formattedClock(addingSeconds seconds: Double) -> String {
+        let target = Date().addingTimeInterval(seconds)
+        let fmt = DateFormatter()
+        fmt.dateFormat = "HH:mm"
+        return fmt.string(from: target)
     }
 }

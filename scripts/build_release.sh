@@ -6,7 +6,8 @@ set -e
 # Usage: ./scripts/build_release.sh [version, e.g. 1.0.1]
 # ==============================================================================
 
-VERSION="${1:-1.0.1}"
+VERSION="${1:-1.0.2}"
+BUILD_NUMBER="${2:-3}"
 APP_NAME="Somnius"
 SCHEME="Untitled Project"
 BUILD_DIR="$(pwd)/build_output"
@@ -44,7 +45,7 @@ xcodebuild archive \
   -destination 'platform=macOS' \
   -archivePath "$ARCHIVE_PATH" \
   MARKETING_VERSION="$VERSION" \
-  CURRENT_PROJECT_VERSION="2" \
+  CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
   MACOSX_DEPLOYMENT_TARGET="12.0" \
   -quiet
 
@@ -118,6 +119,16 @@ for root, _, files in os.walk(app_path):
                 pass
 PYEOF
 
+# Embed compiled native Rust core engine (somnius-core)
+if [ -f "$(pwd)/somnius-core/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
+    echo "🦀 Building native Rust somnius-core engine (macOS 12.0+)..."
+    MACOSX_DEPLOYMENT_TARGET=12.0 cargo build --release --manifest-path "$(pwd)/somnius-core/Cargo.toml"
+    mkdir -p "$APP_PATH/Contents/Frameworks"
+    cp -f "$(pwd)/somnius-core/target/release/libsomnius_core.dylib" "$APP_PATH/Contents/Frameworks/libsomnius_core.dylib"
+    install_name_tool -id "@rpath/libsomnius_core.dylib" "$APP_PATH/Contents/Frameworks/libsomnius_core.dylib" 2>/dev/null || true
+    chmod +x "$APP_PATH/Contents/Frameworks/libsomnius_core.dylib"
+fi
+
 echo "🔏 Re-signing $APP_NAME.app and embedded frameworks for macOS 12.0+ compatibility..."
 if [ -d "$APP_PATH/Contents/Frameworks/Sparkle.framework" ]; then
     find "$APP_PATH/Contents/Frameworks/Sparkle.framework" -depth \( -name "*.xpc" -o -name "*.app" -o -name "Autoupdate" \) | while read -r item; do
@@ -126,6 +137,11 @@ if [ -d "$APP_PATH/Contents/Frameworks/Sparkle.framework" ]; then
         fi
     done
 fi
+for dylib in "$APP_PATH/Contents/Frameworks/"*.dylib; do
+    if [ -f "$dylib" ]; then
+        codesign --force --sign - --timestamp=none "$dylib"
+    fi
+done
 for fw in "$APP_PATH/Contents/Frameworks/"*.framework; do
     codesign --force --sign - --timestamp=none "$fw"
 done

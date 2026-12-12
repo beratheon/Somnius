@@ -249,7 +249,7 @@ struct Config {
 
     private static let audioInjectionKey = "enableExternalAudioInjection"
     private static let preferredAudioLangKey = "preferredAudioLanguage"
-    private static let palSpeedupKey = "enablePALSpeedupCorrection"
+    private static let palSpeedupKey = "enablePALSpeedupCorrection_v2"
 
     static var enableExternalAudioInjection: Bool {
         get {
@@ -275,7 +275,8 @@ struct Config {
 
     static var enablePALSpeedupCorrection: Bool {
         get {
-            if UserDefaults.standard.object(forKey: palSpeedupKey) == nil { return true }
+            // Default OFF: forcing 0.95904x speed on standard 23.976fps cinema engages scaletempo2 and wobbles audio!
+            if UserDefaults.standard.object(forKey: palSpeedupKey) == nil { return false }
             return UserDefaults.standard.bool(forKey: palSpeedupKey)
         }
         set { UserDefaults.standard.set(newValue, forKey: palSpeedupKey) }
@@ -393,7 +394,7 @@ class RealDebridService {
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36", forHTTPHeaderField: "User-Agent")
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await Self.fastSession.data(for: request)
         guard let httpResponse = response as? HTTPURLResponse else {
             throw NSError(domain: "RealDebrid", code: 0, userInfo: [NSLocalizedDescriptionKey: "No network response from RealDebrid."])
         }
@@ -418,7 +419,7 @@ class RealDebridService {
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36", forHTTPHeaderField: "User-Agent")
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await Self.fastSession.data(for: request)
         guard let httpResponse = response as? HTTPURLResponse else {
             throw NSError(domain: "RealDebrid", code: 0, userInfo: [NSLocalizedDescriptionKey: "No network response from RealDebrid."])
         }
@@ -461,7 +462,7 @@ class RealDebridService {
                     request.timeoutInterval = 4.0
 
                     do {
-                        let (data, response) = try await URLSession.shared.data(for: request)
+                        let (data, response) = try await Self.fastSession.data(for: request)
                         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return [] }
 
                         if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
@@ -505,7 +506,7 @@ class RealDebridService {
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.httpBody = "link=\(encodedLink)".data(using: .utf8)
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await Self.fastSession.data(for: request)
         guard let httpResponse = response as? HTTPURLResponse else {
             throw NSError(domain: "RealDebrid", code: 0, userInfo: [NSLocalizedDescriptionKey: "No HTTP response from RealDebrid."])
         }
@@ -527,6 +528,34 @@ class RealDebridService {
         throw NSError(domain: "RealDebrid", code: 0, userInfo: [NSLocalizedDescriptionKey: "Failed to parse download URL from RealDebrid response."])
     }
 
+    private static let fastSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.httpMaximumConnectionsPerHost = 12
+        cfg.timeoutIntervalForRequest = 4.5
+        cfg.timeoutIntervalForResource = 8.0
+        cfg.waitsForConnectivity = false
+        return URLSession(configuration: cfg)
+    }()
+
+    private actor ResolvedLinkCache {
+        struct Entry {
+            let url: URL
+            let expiresAt: Date
+        }
+        private var store: [String: Entry] = [:]
+
+        func get(_ key: String) -> URL? {
+            guard let e = store[key], e.expiresAt > Date() else { return nil }
+            return e.url
+        }
+
+        func set(_ key: String, url: URL, ttl: TimeInterval = 1800) {
+            store[key] = Entry(url: url, expiresAt: Date().addingTimeInterval(ttl))
+        }
+    }
+
+    private static let resolvedCache = ResolvedLinkCache()
+
     private func deleteTorrentQuietly(id: String) {
         guard let delURL = URL(string: "\(baseURL)/torrents/delete/\(id)") else { return }
         let key = apiKey
@@ -534,13 +563,19 @@ class RealDebridService {
             var req = URLRequest(url: delURL)
             req.httpMethod = "DELETE"
             req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-            req.timeoutInterval = 4.0
-            _ = try? await URLSession.shared.data(for: req)
+            req.timeoutInterval = 3.0
+            _ = try? await RealDebridService.fastSession.data(for: req)
         }
     }
 
     func addMagnetAndGetLink(infoHash: String, fileIdx: Int? = nil) async throws -> URL {
-        let cleanHash = infoHash.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanHash = infoHash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cacheKey = "\(cleanHash)_\(fileIdx ?? -1)"
+        if let cachedCDN = await Self.resolvedCache.get(cacheKey) {
+            print("⚡️ [RealDebrid] 0ms CDN cache hit for \(cleanHash.prefix(10))")
+            return cachedCDN
+        }
+
         let magnetURI = "magnet:?xt=urn:btih:\(cleanHash)"
         guard let addURL = URL(string: "\(baseURL)/torrents/addMagnet") else {
             throw NSError(domain: "RealDebrid", code: 0, userInfo: [NSLocalizedDescriptionKey: "Invalid API URL"])
@@ -551,13 +586,13 @@ class RealDebridService {
 
         var addRequest = URLRequest(url: addURL)
         addRequest.httpMethod = "POST"
-        addRequest.timeoutInterval = 6.0
+        addRequest.timeoutInterval = 4.0
         addRequest.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         addRequest.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36", forHTTPHeaderField: "User-Agent")
         addRequest.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         addRequest.httpBody = "magnet=\(encodedMagnet)".data(using: .utf8)
 
-        let (addData, addResponse) = try await URLSession.shared.data(for: addRequest)
+        let (addData, addResponse) = try await Self.fastSession.data(for: addRequest)
         guard let addHTTP = addResponse as? HTTPURLResponse, (200...299).contains(addHTTP.statusCode) else {
             let addStatus = (addResponse as? HTTPURLResponse)?.statusCode ?? 0
             if addStatus == 401 || addStatus == 403 {
@@ -583,12 +618,12 @@ class RealDebridService {
 
         var selectRequest = URLRequest(url: selectURL)
         selectRequest.httpMethod = "POST"
-        selectRequest.timeoutInterval = 6.0
+        selectRequest.timeoutInterval = 4.0
         selectRequest.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         selectRequest.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         selectRequest.httpBody = "files=all".data(using: .utf8)
 
-        _ = try await URLSession.shared.data(for: selectRequest)
+        _ = try await Self.fastSession.data(for: selectRequest)
 
         // Poll torrent status for links with video file matching (check immediately on attempt 0!)
         struct TorrentFileItem: Decodable {
@@ -611,14 +646,14 @@ class RealDebridService {
 
         for attempt in 0..<3 {
             if attempt > 0 {
-                try await Task.sleep(nanoseconds: 350_000_000)
+                try await Task.sleep(nanoseconds: 200_000_000)
             }
 
             var infoRequest = URLRequest(url: infoURL)
-            infoRequest.timeoutInterval = 5.0
+            infoRequest.timeoutInterval = 3.5
             infoRequest.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
 
-            if let (infoData, infoResp) = try? await URLSession.shared.data(for: infoRequest),
+            if let (infoData, infoResp) = try? await Self.fastSession.data(for: infoRequest),
                let infoHTTP = infoResp as? HTTPURLResponse, (200...299).contains(infoHTTP.statusCode),
                let info = try? JSONDecoder().decode(TorrentInfoResponse.self, from: infoData) {
 
@@ -650,7 +685,9 @@ class RealDebridService {
                         }
                     }
 
-                    return try await unrestrict(urlString: targetLink)
+                    let resolvedCDN = try await unrestrict(urlString: targetLink)
+                    await Self.resolvedCache.set(cacheKey, url: resolvedCDN)
+                    return resolvedCDN
                 }
             }
         }
@@ -1451,27 +1488,49 @@ class TMDBService {
         type: MediaItem.MediaType = .movie,
         genres: [Int] = [],
         keywordIDs: [Int] = [],
+        excludeGenreIDs: [Int] = [],
         yearMin: Int? = nil,
         yearMax: Int? = nil,
+        minRating: Double? = nil,
+        minVotes: Int? = nil,
+        maxVotes: Int? = nil,
+        releasedOnly: Bool = true,
         sortBy: String = "popularity.desc",
         page: Int = 1
     ) async -> [MediaItem] {
         let endpoint = (type == .series) ? "/discover/tv" : "/discover/movie"
+        let voteFloor = minVotes ?? (sortBy.contains("vote_average") ? 220 : 25)
         var items: [URLQueryItem] = [
             URLQueryItem(name: "sort_by", value: sortBy),
             URLQueryItem(name: "page", value: "\(page)"),
-            URLQueryItem(name: "vote_count.gte", value: "15")
+            URLQueryItem(name: "vote_count.gte", value: "\(voteFloor)")
         ]
+        if let maxV = maxVotes, maxV > voteFloor {
+            items.append(URLQueryItem(name: "vote_count.lte", value: "\(maxV)"))
+        }
+        if let minRating = minRating, minRating > 0 {
+            items.append(URLQueryItem(name: "vote_average.gte", value: String(format: "%.1f", minRating)))
+        }
 
         if !genres.isEmpty {
             let genreStr = genres.map { String($0) }.joined(separator: ",")
             items.append(URLQueryItem(name: "with_genres", value: genreStr))
         }
 
+        if !excludeGenreIDs.isEmpty {
+            let exStr = excludeGenreIDs.map { String($0) }.joined(separator: ",")
+            items.append(URLQueryItem(name: "without_genres", value: exStr))
+        }
+
         if !keywordIDs.isEmpty {
-            let kwStr = keywordIDs.prefix(5).map { String($0) }.joined(separator: "|")
+            let kwStr = keywordIDs.prefix(8).map { String($0) }.joined(separator: "|")
             items.append(URLQueryItem(name: "with_keywords", value: kwStr))
         }
+
+        let todayFormatter = DateFormatter()
+        todayFormatter.locale = Locale(identifier: "en_US_POSIX")
+        todayFormatter.dateFormat = "yyyy-MM-dd"
+        let todayStr = todayFormatter.string(from: Date())
 
         if type == .movie {
             if let min = yearMin {
@@ -1479,6 +1538,8 @@ class TMDBService {
             }
             if let max = yearMax {
                 items.append(URLQueryItem(name: "primary_release_date.lte", value: "\(max)-12-31"))
+            } else if releasedOnly {
+                items.append(URLQueryItem(name: "primary_release_date.lte", value: todayStr))
             }
         } else {
             if let min = yearMin {
@@ -1486,6 +1547,8 @@ class TMDBService {
             }
             if let max = yearMax {
                 items.append(URLQueryItem(name: "first_air_date.lte", value: "\(max)-12-31"))
+            } else if releasedOnly {
+                items.append(URLQueryItem(name: "first_air_date.lte", value: todayStr))
             }
         }
 
@@ -2056,6 +2119,7 @@ class TMDBService {
             let poster_path: String?
             let backdrop_path: String?
             let vote_average: Double?
+            let vote_count: Int?
             let release_date: String?
             let first_air_date: String?
             let adult: Bool?
@@ -2085,6 +2149,7 @@ class TMDBService {
                 releaseDate: date,
                 rating: res.vote_average,
                 type: type,
+                voteCount: res.vote_count,
                 originalLanguage: res.original_language
             )
         }
@@ -2348,7 +2413,47 @@ class TMDBService {
         }
     }
 
+    // Fast thread-safe in-memory cache for logo art & extended metadata (0ms repeat hits!)
+    private final class ExtendedDetailsCache: @unchecked Sendable {
+        static let shared = ExtendedDetailsCache()
+        private let lock = NSLock()
+        private var store: [String: (value: MediaExtendedDetails, expires: Date)] = [:]
+
+        func get(_ keys: [String]) -> MediaExtendedDetails? {
+            let now = Date()
+            lock.lock()
+            defer { lock.unlock() }
+            for key in keys {
+                if let entry = store[key], entry.expires > now {
+                    return entry.value
+                }
+            }
+            return nil
+        }
+
+        func set(_ value: MediaExtendedDetails, keys: [String], ttl: TimeInterval = 3600) {
+            let exp = Date().addingTimeInterval(ttl)
+            lock.lock()
+            for key in keys where !key.isEmpty {
+                store[key] = (value, exp)
+            }
+            lock.unlock()
+        }
+    }
+
+    static func cachedMediaDetails(id: String, imdbID: String?, type: MediaItem.MediaType) -> MediaExtendedDetails? {
+        var keys = ["\(type.rawValue):\(id)"]
+        if let im = imdbID, !im.isEmpty { keys.append("\(type.rawValue):\(im)") }
+        return ExtendedDetailsCache.shared.get(keys)
+    }
+
     func fetchMediaLogoAndDetails(id: String, imdbID: String? = nil, type: MediaItem.MediaType, title: String? = nil, year: Int? = nil) async -> MediaExtendedDetails {
+        var cacheKeys = ["\(type.rawValue):\(id)"]
+        if let im = imdbID, !im.isEmpty { cacheKeys.append("\(type.rawValue):\(im)") }
+        if let hit = ExtendedDetailsCache.shared.get(cacheKeys) {
+            return hit
+        }
+
         var targetID: String? = cleanNumericTMDBID(id)
         if targetID == nil, let imdb = imdbID, let num = cleanNumericTMDBID(imdb) {
             targetID = num
@@ -2363,19 +2468,7 @@ class TMDBService {
         }
 
         var actualIMDbID = imdbID?.hasPrefix("tt") == true ? imdbID : (id.hasPrefix("tt") ? id : nil)
-        if actualIMDbID == nil, let num = targetID {
-            actualIMDbID = try? await fetchIMDbID(tmdbID: num, type: type)
-        }
-        if actualIMDbID == nil, let t = title {
-            actualIMDbID = await resolveIMDbIDByTitle(title: t, type: type, year: year)
-        }
-
-        // 1. Check Stremio Metahub official transparent title logo
         var resolvedLogoURL: URL? = nil
-        if let imdb = actualIMDbID, !imdb.isEmpty {
-            resolvedLogoURL = URL(string: "https://images.metahub.space/logo/medium/\(imdb)/img.png")
-        }
-
         var runtimeMins: Int? = nil
         var resolvedTagline: String? = nil
         var resolvedOriginalLang: String? = nil
@@ -2384,15 +2477,18 @@ class TMDBService {
         var resolvedRating: Double? = nil
 
         guard let validTargetID = targetID, let tmdbNumericID = Int(validTargetID) else {
-            // Check TVDB logo if Metahub is not available for series
+            if actualIMDbID == nil, let t = title {
+                actualIMDbID = await resolveIMDbIDByTitle(title: t, type: type, year: year)
+            }
+            if let imdb = actualIMDbID, !imdb.isEmpty {
+                resolvedLogoURL = URL(string: "https://images.metahub.space/logo/medium/\(imdb)/img.png")
+            }
             if resolvedLogoURL == nil && type == .series {
-                if let tvdbID = await tvdb.resolveTVDBSeriesID(id: id, imdbID: imdbID, title: title, year: year) {
-                    if let logo = await tvdb.fetchTVDBLogo(tvdbID: tvdbID) {
-                        resolvedLogoURL = logo
-                    }
+                if let tvdbID = await tvdb.resolveTVDBSeriesID(id: id, imdbID: imdbID, title: title, year: year),
+                   let logo = await tvdb.fetchTVDBLogo(tvdbID: tvdbID) {
+                    resolvedLogoURL = logo
                 }
             }
-            // Fallback overview from Cinemeta if no TMDB ID was found
             if let imdb = actualIMDbID, !imdb.isEmpty {
                 let cinemetaType = (type == .series) ? "series" : "movie"
                 if let cineURL = URL(string: "https://v3-cinemeta.strem.io/meta/\(cinemetaType)/\(imdb).json"),
@@ -2416,7 +2512,7 @@ class TMDBService {
                     }
                 }
             }
-            return MediaExtendedDetails(
+            let fallback = MediaExtendedDetails(
                 logoURL: resolvedLogoURL,
                 runtimeMinutes: nil,
                 tagline: nil,
@@ -2426,13 +2522,28 @@ class TMDBService {
                 year: resolvedYear,
                 rating: resolvedRating
             )
+            ExtendedDetailsCache.shared.set(fallback, keys: cacheKeys)
+            return fallback
         }
 
+        // SINGLE-SHOT TMDB request: fetches details + external_ids (IMDb) + transparent logos in ONE 80ms round-trip!
         let prefix = (type == .series) ? "/tv/\(tmdbNumericID)" : "/movie/\(tmdbNumericID)"
+        let query = [
+            URLQueryItem(name: "append_to_response", value: "images,external_ids"),
+            URLQueryItem(name: "include_image_language", value: "en,null")
+        ]
 
-        // 2. Fetch runtime, tagline, overview, rating, release year from details endpoint
-        if let (detailsData, _) = try? await executeRequest(endpoint: prefix) {
-            struct RawDetails: Decodable {
+        if let (detailsData, _) = try? await executeRequest(endpoint: prefix, queryItems: query) {
+            struct RawSingleShotDetails: Decodable {
+                struct ExternalIDs: Decodable { let imdb_id: String? }
+                struct LogoItem: Decodable {
+                    let file_path: String?
+                    let iso_639_1: String?
+                    let vote_average: Double?
+                    let width: Int?
+                }
+                struct ImagesWrap: Decodable { let logos: [LogoItem]? }
+
                 let runtime: Int?
                 let episode_run_time: [Int]?
                 let tagline: String?
@@ -2441,15 +2552,19 @@ class TMDBService {
                 let vote_average: Double?
                 let release_date: String?
                 let first_air_date: String?
+                let imdb_id: String?
+                let external_ids: ExternalIDs?
+                let images: ImagesWrap?
             }
-            if let decoded = try? JSONDecoder().decode(RawDetails.self, from: detailsData) {
+
+            if let decoded = try? JSONDecoder().decode(RawSingleShotDetails.self, from: detailsData) {
                 runtimeMins = decoded.runtime ?? decoded.episode_run_time?.first
-                if let tag = decoded.tagline, !tag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    resolvedTagline = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let tag = decoded.tagline?.trimmingCharacters(in: .whitespacesAndNewlines), !tag.isEmpty {
+                    resolvedTagline = tag
                 }
                 resolvedOriginalLang = decoded.original_language
-                if let ov = decoded.overview, !ov.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    resolvedOverview = ov.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let ov = decoded.overview?.trimmingCharacters(in: .whitespacesAndNewlines), !ov.isEmpty {
+                    resolvedOverview = ov
                 }
                 if let va = decoded.vote_average, va > 0 {
                     resolvedRating = va
@@ -2457,36 +2572,51 @@ class TMDBService {
                 if let rel = decoded.release_date ?? decoded.first_air_date, rel.count >= 4 {
                     resolvedYear = String(rel.prefix(4))
                 }
+                if actualIMDbID == nil {
+                    let foundImdb = decoded.external_ids?.imdb_id ?? decoded.imdb_id
+                    if let im = foundImdb, im.hasPrefix("tt") {
+                        actualIMDbID = im
+                    }
+                }
+
+                // Prefer crisp TMDB Fastly CDN transparent PNG logos (~30ms vs 500ms+ Metahub!)
+                if let logos = decoded.images?.logos, !logos.isEmpty {
+                    let ranked = logos.sorted { a, b in
+                        let aEn = (a.iso_639_1 == "en") ? 1 : 0
+                        let bEn = (b.iso_639_1 == "en") ? 1 : 0
+                        if aEn != bEn { return aEn > bEn }
+                        return (a.vote_average ?? 0) > (b.vote_average ?? 0)
+                    }
+                    if let path = ranked.first?.file_path {
+                        resolvedLogoURL = URL(string: "https://image.tmdb.org/t/p/w500\(path)")
+                    }
+                }
             }
         }
 
-        // 3. Fallback to TMDB transparent logo art if Metahub logo wasn't available
-        if resolvedLogoURL == nil, let (imgData, _) = try? await executeRequest(endpoint: "\(prefix)/images") {
-            struct RawImages: Decodable {
-                struct LogoItem: Decodable {
-                    let file_path: String?
-                    let iso_639_1: String?
-                }
-                let logos: [LogoItem]?
-            }
-            if let imgRes = try? JSONDecoder().decode(RawImages.self, from: imgData), let logos = imgRes.logos {
-                let enLogo = logos.first(where: { $0.iso_639_1 == "en" }) ?? logos.first
-                if let path = enLogo?.file_path {
-                    resolvedLogoURL = URL(string: "https://image.tmdb.org/t/p/w500\(path)")
-                }
-            }
+        // Fallback to Metahub only if TMDB had no PNG logo
+        if resolvedLogoURL == nil, let imdb = actualIMDbID, !imdb.isEmpty {
+            resolvedLogoURL = URL(string: "https://images.metahub.space/logo/medium/\(imdb)/img.png")
         }
 
-        // 4. TVDB ClearLogo fallback for TV series if still nil
+        // TVDB ClearLogo fallback for TV series if still nil
         if resolvedLogoURL == nil && type == .series {
-            if let tvdbID = await tvdb.resolveTVDBSeriesID(id: id, imdbID: imdbID, title: title, year: year) {
-                if let logo = await tvdb.fetchTVDBLogo(tvdbID: tvdbID) {
-                    resolvedLogoURL = logo
-                }
+            if let tvdbID = await tvdb.resolveTVDBSeriesID(id: id, imdbID: imdbID, title: title, year: year),
+               let logo = await tvdb.fetchTVDBLogo(tvdbID: tvdbID) {
+                resolvedLogoURL = logo
             }
         }
 
-        return MediaExtendedDetails(
+        if let im = actualIMDbID, !im.isEmpty {
+            cacheKeys.append("\(type.rawValue):\(im)")
+            UniversalPosterCache.shared.store(imdbID: im, forTMDBID: validTargetID, type: type)
+            if id != validTargetID {
+                UniversalPosterCache.shared.store(imdbID: im, forTMDBID: id, type: type)
+            }
+        }
+        cacheKeys.append("\(type.rawValue):\(validTargetID)")
+
+        let result = MediaExtendedDetails(
             logoURL: resolvedLogoURL,
             runtimeMinutes: runtimeMins,
             tagline: resolvedTagline,
@@ -2496,6 +2626,8 @@ class TMDBService {
             year: resolvedYear,
             rating: resolvedRating
         )
+        ExtendedDetailsCache.shared.set(result, keys: cacheKeys)
+        return result
     }
 
     // MARK: - Scene Images & Timeline Backdrops

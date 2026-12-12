@@ -12,3 +12,4 @@ data/
 !scripts/*.py
 test_*.swift
 parse_*.swift
+somnius-core/target/

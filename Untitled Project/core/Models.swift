@@ -106,6 +106,30 @@ public struct SourceMatchResult {
     }
 }
 
+    /// Filters & orders fallback candidates so Real-Debrid waves and P2P failovers NEVER jump
+    /// into oversized `ExceedsLine` streams on a weak connection when smooth streams exist.
+    public static func bandwidthSafeFallbacks(
+        from links: [AggregatedLink],
+        runtimeSecs: Double = 7080.0
+    ) -> [AggregatedLink] {
+        guard !links.isEmpty, BandwidthEngine.liveAdaptiveEnabled else { return links }
+        let evalMap = BandwidthEngine.evaluateBatch(
+            links: links,
+            bandwidthMbps: BandwidthEngine.liveEffectiveMbps,
+            isDebridMode: Config.isDebridMode,
+            runtimeSecs: runtimeSecs
+        )
+        let smooth = links.filter { (evalMap[$0.id]?.fit ?? .comfortable) <= .comfortable }
+        if !smooth.isEmpty {
+            return smooth.sorted { (evalMap[$0.id]?.score ?? 0) > (evalMap[$1.id]?.score ?? 0) }
+        }
+        let tight = links.filter { (evalMap[$0.id]?.fit ?? .exceedsLine) <= .tightFit }
+        if !tight.isEmpty {
+            return tight.sorted { (evalMap[$0.id]?.score ?? 0) > (evalMap[$1.id]?.score ?? 0) }
+        }
+        return links.sorted { (evalMap[$0.id]?.estimatedMbps ?? 999.0) < (evalMap[$1.id]?.estimatedMbps ?? 999.0) }
+    }
+
     public static func evaluateSourceMatch(
         link: AggregatedLink,
         targetTitle: String?,
@@ -191,7 +215,8 @@ public struct SourceMatchResult {
         preferredQuality: String? = nil,
         maxGbSize: Double? = nil,
         targetTitle: String? = nil,
-        targetYear: Int? = nil
+        targetYear: Int? = nil,
+        runtimeSecs: Double = 7080.0
     ) -> AggregatedLink? {
         guard !links.isEmpty else { return nil }
 
@@ -200,7 +225,7 @@ public struct SourceMatchResult {
             !evaluateSourceMatch(link: link, targetTitle: targetTitle, targetYear: targetYear).isMismatched
         }
 
-        let candidatePool: [AggregatedLink]
+        var candidatePool: [AggregatedLink]
         if !cleanCandidates.isEmpty {
             candidatePool = cleanCandidates
         } else if targetYear != nil || targetTitle != nil {
@@ -212,6 +237,70 @@ public struct SourceMatchResult {
         }
 
         let isDebrid = Config.isDebridMode
+
+        // Respect explicit hard max size (e.g. stall recovery step-down or user cap) before ranking
+        let explicitMaxGb = maxGbSize ?? Config.autoPlayMaxGbSize
+        if explicitMaxGb > 0 {
+            let withinCap = candidatePool.filter { link in
+                if let gb = link.sizeInGigabytes, gb > explicitMaxGb { return false }
+                return true
+            }
+            if !withinCap.isEmpty {
+                candidatePool = withinCap
+            }
+        }
+
+        // Rust Adaptive Bandwidth Engine: strictly picks the highest-fidelity stream
+        // whose bitrate mathematically fits inside the user's CURRENT live internet speed!
+        if BandwidthEngine.liveAdaptiveEnabled {
+            let effectiveMbps = BandwidthEngine.liveEffectiveMbps
+            let evalMap = BandwidthEngine.evaluateBatch(
+                links: candidatePool,
+                bandwidthMbps: effectiveMbps,
+                isDebridMode: isDebrid,
+                runtimeSecs: runtimeSecs,
+                targetTitle: targetTitle,
+                targetYear: targetYear,
+                maxGbOverride: maxGbSize
+            )
+
+            // HARD BANDWIDTH GUARDRAIL:
+            // 1. Prefer Silk/Comfortable streams that will NEVER buffer on the user's current connection.
+            // 2. Only fall back to TightFit if zero Silk/Comfortable streams exist.
+            // 3. Only if literally every stream exceeds the line (e.g. 6 Mbps Wi-Fi), pick the LIGHTEST stream!
+            let smoothPool = candidatePool.filter { (evalMap[$0.id]?.fit ?? .comfortable) <= .comfortable }
+            let tightPool = smoothPool.isEmpty
+                ? candidatePool.filter { (evalMap[$0.id]?.fit ?? .exceedsLine) <= .tightFit }
+                : []
+
+            if !smoothPool.isEmpty {
+                let ranked = smoothPool.sorted { a, b in
+                    let sa = evalMap[a.id]?.score ?? Int64(a.score)
+                    let sb = evalMap[b.id]?.score ?? Int64(b.score)
+                    if sa != sb { return sa > sb }
+                    return (a.seeds ?? 0) > (b.seeds ?? 0)
+                }
+                if let best = ranked.first { return best }
+            } else if !tightPool.isEmpty {
+                let ranked = tightPool.sorted { a, b in
+                    let sa = evalMap[a.id]?.score ?? Int64(a.score)
+                    let sb = evalMap[b.id]?.score ?? Int64(b.score)
+                    if sa != sb { return sa > sb }
+                    return (a.seeds ?? 0) > (b.seeds ?? 0)
+                }
+                if let best = ranked.first { return best }
+            } else {
+                // Every stream exceeds current connection: always pick the lightest playable bitrate!
+                let lightest = candidatePool.sorted { a, b in
+                    let ma = evalMap[a.id]?.estimatedMbps ?? 999.0
+                    let mb = evalMap[b.id]?.estimatedMbps ?? 999.0
+                    if abs(ma - mb) > 0.3 { return ma < mb }
+                    return (a.seeds ?? 0) > (b.seeds ?? 0)
+                }
+                if let best = lightest.first { return best }
+            }
+        }
+
         let maxGb = maxGbSize ?? Config.autoPlayMaxGbSize
 
         // Filter out oversized files if configured
@@ -661,6 +750,146 @@ struct StreamParser {
     }
 }
 
+// MARK: - Universal IMDb Poster Cache & Resolver
+/// Guarantees every poster across Somnius (including TMDB-generated Living Lists, Seasonal Cinema,
+/// Auteur Study, Letterboxd Hall of Fame, Search & Watchlist) resolves to the universal standard:
+/// `https://btttr.cc/poster-rq/imdb/poster-default/{imdb_id}.jpg?rs=IM`
+final class UniversalPosterCache: @unchecked Sendable {
+    static let shared = UniversalPosterCache()
+
+    private let lock = NSLock()
+    private var map: [String: String] = [:] // "\(type):\(tmdbId)" -> "tt..."
+    private var inFlight: [String: Task<String?, Never>] = [:]
+    private var pendingSaveWorkItem: DispatchWorkItem? = nil
+
+    private let fileURL: URL? = {
+        guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let dir = appSupport.appendingPathComponent("Somnius", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("universal_imdb_posters.json")
+    }()
+
+    private init() {
+        if let url = fileURL,
+           let data = try? Data(contentsOf: url),
+           let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
+            self.map = decoded
+        }
+    }
+
+    static func posterURL(forIMDbID imdbID: String) -> URL? {
+        let clean = imdbID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard clean.hasPrefix("tt") else { return nil }
+        return URL(string: "https://btttr.cc/poster-rq/imdb/poster-default/\(clean).jpg?rs=IM")
+    }
+
+    private func cacheKey(type: MediaItem.MediaType, id: String) -> String {
+        "\(type.rawValue):\(id)"
+    }
+
+    func cachedIMDbID(for item: MediaItem) -> String? {
+        if let direct = item.resolvedIMDbID, direct.hasPrefix("tt") { return direct }
+        let k1 = cacheKey(type: item.type, id: item.id)
+        let k2 = item.cleanTMDBID.map { cacheKey(type: item.type, id: $0) }
+        lock.lock()
+        defer { lock.unlock() }
+        if let hit = map[k1] { return hit }
+        if let k2, let hit = map[k2] { return hit }
+        return nil
+    }
+
+    func store(imdbID: String, forTMDBID tmdbID: String, type: MediaItem.MediaType) {
+        let cleanIMDb = imdbID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleanIMDb.hasPrefix("tt"), !tmdbID.isEmpty else { return }
+        let key = cacheKey(type: type, id: tmdbID)
+        lock.lock()
+        let changed = (map[key] != cleanIMDb)
+        map[key] = cleanIMDb
+        lock.unlock()
+        if changed {
+            scheduleSave()
+        }
+    }
+
+    /// Resolves and caches the universal `btttr.cc` IMDb poster URL for any MediaItem (0ms on cache hit).
+    func resolvePosterURL(for item: MediaItem) async -> URL? {
+        if let imdb = cachedIMDbID(for: item) {
+            return Self.posterURL(forIMDbID: imdb)
+        }
+        guard let tmdbNum = item.cleanTMDBID else {
+            return item.posterURL
+        }
+        let key = cacheKey(type: item.type, id: tmdbNum)
+
+        let task: Task<String?, Never> = {
+            lock.lock()
+            defer { lock.unlock() }
+            if let existing = inFlight[key] { return existing }
+            let t = Task<String?, Never> {
+                let fetched = try? await TMDBService().fetchIMDbID(tmdbID: tmdbNum, type: item.type)
+                if let valid = fetched, valid.hasPrefix("tt") {
+                    self.store(imdbID: valid, forTMDBID: tmdbNum, type: item.type)
+                    if item.id != tmdbNum {
+                        self.store(imdbID: valid, forTMDBID: item.id, type: item.type)
+                    }
+                    return valid
+                }
+                return nil
+            }
+            inFlight[key] = t
+            return t
+        }()
+
+        let resolvedIMDb = await task.value
+
+        lock.lock()
+        inFlight[key] = nil
+        lock.unlock()
+
+        if let imdb = resolvedIMDb {
+            return Self.posterURL(forIMDbID: imdb)
+        }
+        return item.posterURL
+    }
+
+    /// Background batch resolver for freshly generated TMDB lists (Living Catalogs, Winter Cinema, Auteur Study, Letterboxd).
+    func prefetchIMDbIDs(for items: [MediaItem]) {
+        let missing = items.filter { cachedIMDbID(for: $0) == nil && $0.cleanTMDBID != nil }
+        guard !missing.isEmpty else { return }
+        Task.detached(priority: .utility) {
+            for start in stride(from: 0, to: missing.count, by: 8) {
+                let chunk = Array(missing[start..<min(start + 8, missing.count)])
+                await withTaskGroup(of: Void.self) { group in
+                    for item in chunk {
+                        group.addTask {
+                            _ = await UniversalPosterCache.shared.resolvePosterURL(for: item)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func scheduleSave() {
+        lock.lock()
+        pendingSaveWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, let url = self.fileURL else { return }
+            self.lock.lock()
+            let snapshot = self.map
+            self.lock.unlock()
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
+        pendingSaveWorkItem = work
+        lock.unlock()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0, execute: work)
+    }
+}
+
 struct MediaItem: Identifiable, Codable, Hashable {
     let id: String
     let title: String
@@ -673,6 +902,11 @@ struct MediaItem: Identifiable, Codable, Hashable {
     var imdbID: String?
     let voteCount: Int?
     var originalLanguage: String?
+
+    /// Accurate default runtime for bitrate math: 48 min (2880s) for TV episodes vs 118 min (7080s) for feature films.
+    var estimatedRuntimeSeconds: Double {
+        type == .series ? 2880.0 : 7080.0
+    }
 
     var resolvedIMDbID: String? {
         if let imdb = imdbID, imdb.hasPrefix("tt") { return imdb }
@@ -714,13 +948,19 @@ struct MediaItem: Identifiable, Codable, Hashable {
     }
 
     var posterUrl: URL? {
+        // Universal Somnius Poster Standard: https://btttr.cc/poster-rq/imdb/poster-default/{imdb_id}.jpg?rs=IM
         if let imdb = resolvedIMDbID, !imdb.isEmpty {
-            return URL(string: "https://btttr.cc/poster-rq/imdb/poster-default/\(imdb).jpg?rs=IM")
+            return UniversalPosterCache.posterURL(forIMDbID: imdb)
+        }
+        if let cachedIMDb = UniversalPosterCache.shared.cachedIMDbID(for: self) {
+            return UniversalPosterCache.posterURL(forIMDbID: cachedIMDb)
         }
         if let pURL = posterURL {
             let pStr = pURL.absoluteString
             if pStr.contains("btttr.cc/poster/") {
-                let updated = pStr.replacingOccurrences(of: "btttr.cc/poster/", with: "btttr.cc/poster-rq/").replacingOccurrences(of: "?tag=none", with: "?rs=IM")
+                let updated = pStr
+                    .replacingOccurrences(of: "btttr.cc/poster/", with: "btttr.cc/poster-rq/")
+                    .replacingOccurrences(of: "?tag=none", with: "?rs=IM")
                 return URL(string: updated)
             }
             return pURL
@@ -728,17 +968,18 @@ struct MediaItem: Identifiable, Codable, Hashable {
         return nil
     }
     var backdropUrl: URL? {
+        // Use fast HD w1280 backdrops (~120 KB) instead of 6–12 MB uncompressed /original JPEGs!
         if let bURL = backdropURL {
             let str = bURL.absoluteString
-            if str.contains("image.tmdb.org/t/p/w1280") {
-                return URL(string: str.replacingOccurrences(of: "/t/p/w1280", with: "/t/p/original"))
+            if str.contains("image.tmdb.org/t/p/original") {
+                return URL(string: str.replacingOccurrences(of: "/t/p/original", with: "/t/p/w1280"))
             } else if str.contains("image.tmdb.org/t/p/w500") {
-                return URL(string: str.replacingOccurrences(of: "/t/p/w500", with: "/t/p/original"))
+                return URL(string: str.replacingOccurrences(of: "/t/p/w500", with: "/t/p/w1280"))
             }
             return bURL
         }
         if let imdb = resolvedIMDbID, !imdb.isEmpty {
-            return URL(string: "https://images.metahub.space/background/original/\(imdb)/img.jpg")
+            return URL(string: "https://images.metahub.space/background/medium/\(imdb)/img.jpg")
         }
         return nil
     }

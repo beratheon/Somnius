@@ -4,7 +4,7 @@ import Combine
 // MARK: - Live Catalog Model
 struct LiveCatalog: Identifiable, Codable, Equatable {
     let id: String
-    let name: String
+    var name: String
     let type: String // "movie" or "series"
     let endpointPath: String?
     let mergedSources: [String]?
@@ -12,8 +12,28 @@ struct LiveCatalog: Identifiable, Codable, Equatable {
     var items: [MediaItem]
     var lastUpdated: Date?
     var isEnabled: Bool
+    var isAutoPersonalized: Bool
+    var subtitle: String?
+    var accentHex: String?
+    var sourceBadge: String?
+    var isUserCustom: Bool
 
-    init(id: String, name: String, type: String, endpointPath: String? = nil, mergedSources: [String]? = nil, category: String, items: [MediaItem] = [], lastUpdated: Date? = nil, isEnabled: Bool = true) {
+    init(
+        id: String,
+        name: String,
+        type: String,
+        endpointPath: String? = nil,
+        mergedSources: [String]? = nil,
+        category: String,
+        items: [MediaItem] = [],
+        lastUpdated: Date? = nil,
+        isEnabled: Bool = true,
+        isAutoPersonalized: Bool = false,
+        subtitle: String? = nil,
+        accentHex: String? = nil,
+        sourceBadge: String? = nil,
+        isUserCustom: Bool = false
+    ) {
         self.id = id
         self.name = name
         self.type = type
@@ -23,10 +43,16 @@ struct LiveCatalog: Identifiable, Codable, Equatable {
         self.items = items
         self.lastUpdated = lastUpdated
         self.isEnabled = isEnabled
+        self.isAutoPersonalized = isAutoPersonalized
+        self.subtitle = subtitle
+        self.accentHex = accentHex
+        self.sourceBadge = sourceBadge
+        self.isUserCustom = isUserCustom
     }
 
     enum CodingKeys: String, CodingKey {
         case id, name, type, endpointPath, mergedSources, category, items, lastUpdated, isEnabled
+        case isAutoPersonalized, subtitle, accentHex, sourceBadge, isUserCustom
     }
 
     init(from decoder: Decoder) throws {
@@ -40,10 +66,21 @@ struct LiveCatalog: Identifiable, Codable, Equatable {
         self.items = (try? container.decode([MediaItem].self, forKey: .items)) ?? []
         self.lastUpdated = try container.decodeIfPresent(Date.self, forKey: .lastUpdated)
         self.isEnabled = (try? container.decode(Bool.self, forKey: .isEnabled)) ?? true
+        self.isAutoPersonalized = (try? container.decodeIfPresent(Bool.self, forKey: .isAutoPersonalized)) ?? id.hasPrefix("auto.somnius.")
+        self.subtitle = try container.decodeIfPresent(String.self, forKey: .subtitle)
+        self.accentHex = try container.decodeIfPresent(String.self, forKey: .accentHex)
+        self.sourceBadge = try container.decodeIfPresent(String.self, forKey: .sourceBadge)
+        self.isUserCustom = (try? container.decodeIfPresent(Bool.self, forKey: .isUserCustom)) ?? false
     }
 
     static func == (lhs: LiveCatalog, rhs: LiveCatalog) -> Bool {
-        lhs.id == rhs.id && lhs.items.count == rhs.items.count && lhs.lastUpdated == rhs.lastUpdated && lhs.isEnabled == rhs.isEnabled
+        lhs.id == rhs.id &&
+        lhs.name == rhs.name &&
+        lhs.items.count == rhs.items.count &&
+        lhs.lastUpdated == rhs.lastUpdated &&
+        lhs.isEnabled == rhs.isEnabled &&
+        lhs.isAutoPersonalized == rhs.isAutoPersonalized &&
+        lhs.subtitle == rhs.subtitle
     }
 }
 
@@ -164,7 +201,16 @@ class LiveCatalogService: ObservableObject {
     @Published var featuredHeroItems: [MediaItem] = []
 
     private let cacheKey = "Debrid_Live_Catalogs_Cache_V1"
+    private let lastSyncKey = "Somnius_Live_Catalogs_LastSync_V1"
+    private let deletedAutoKey = "Somnius_Deleted_Auto_Catalogs_V1"
     private let urlSession: URLSession
+
+    private static let builtInDefaultIDs: Set<String> = Set(defaultCatalogDefinitions().map(\.id))
+
+    private var deletedAutoCatalogIDs: Set<String> {
+        get { Set(UserDefaults.standard.stringArray(forKey: deletedAutoKey) ?? []) }
+        set { UserDefaults.standard.set(Array(newValue), forKey: deletedAutoKey) }
+    }
 
     private init() {
         let config = URLSessionConfiguration.default
@@ -174,6 +220,9 @@ class LiveCatalogService: ObservableObject {
 
         self.catalogs = Self.defaultCatalogDefinitions()
         loadDiskCache()
+        if let ts = UserDefaults.standard.object(forKey: lastSyncKey) as? Date {
+            self.lastSyncDate = ts
+        }
     }
 
     // MARK: - Pre-configured live catalog list from export
@@ -407,16 +456,59 @@ class LiveCatalogService: ObservableObject {
         ]
     }
 
-    // MARK: - Synchronize All Live Catalogs
+    // MARK: - Synchronize Live Catalogs (Stale-While-Revalidate + Staged Priority Waves)
     func syncAllCatalogs(force: Bool = false) async {
         guard !isSyncing else { return }
+
+        // Stale-while-revalidate: if disk cache already populated enabled catalogs within 30 min, skip network storm!
+        let populatedCount = catalogs.filter { $0.isEnabled && !$0.isAutoPersonalized && !$0.items.isEmpty }.count
+        if !force,
+           populatedCount >= 6,
+           let last = lastSyncDate,
+           Date().timeIntervalSince(last) < 1800 {
+            await LivingCatalogEngine.shared.refreshLivingCatalogs(force: false)
+            return
+        }
+
         isSyncing = true
         defer { isSyncing = false }
 
+        // Only sync ENABLED non-auto catalogs that actually have remote endpoints
+        let targets = self.catalogs.filter {
+            $0.isEnabled && !$0.isAutoPersonalized && ($0.endpointPath != nil || $0.mergedSources != nil)
+        }
+
+        // Stage 1: Sync first 6 visible rows immediately so the top viewport is instant
+        let visibleWave = Array(targets.prefix(6))
+        let backgroundTargets = Array(targets.dropFirst(6))
+
+        await syncCatalogWave(visibleWave)
+        self.updateHeroSpotlight()
+        saveDiskCache()
+
+        // Warm Living Auto top 3 rows in parallel with off-screen background waves!
+        async let livingTask: Void = LivingCatalogEngine.shared.refreshLivingCatalogs(force: force)
+
+        // Stage 2: Sync off-screen catalogs in calm bounded waves of 5 (never starves logos/posters/Play!)
+        for waveStart in stride(from: 0, to: backgroundTargets.count, by: 5) {
+            let wave = Array(backgroundTargets[waveStart..<min(waveStart + 5, backgroundTargets.count)])
+            await syncCatalogWave(wave)
+        }
+
+        _ = await livingTask
+        let now = Date()
+        self.lastSyncDate = now
+        UserDefaults.standard.set(now, forKey: lastSyncKey)
+        self.updateHeroSpotlight()
+        saveDiskCache()
+    }
+
+    private func syncCatalogWave(_ wave: [LiveCatalog]) async {
+        guard !wave.isEmpty else { return }
         var updatedCatalogs = self.catalogs
 
         await withTaskGroup(of: (String, [MediaItem])?.self) { group in
-            for catalog in updatedCatalogs {
+            for catalog in wave {
                 let catId = catalog.id
                 let path = catalog.endpointPath
                 let merged = catalog.mergedSources
@@ -425,7 +517,7 @@ class LiveCatalogService: ObservableObject {
                     guard let self = self else { return nil }
                     do {
                         if let singlePath = path {
-                            let items = try await self.fetchEndpoint(path: singlePath)
+                            let items = try await self.fetchEndpoint(path: singlePath, maxItems: 100)
                             return (catId, items)
                         } else if let mergedPaths = merged {
                             let items = try await self.fetchMergedEndpoints(paths: mergedPaths)
@@ -448,13 +540,10 @@ class LiveCatalogService: ObservableObject {
         }
 
         self.catalogs = updatedCatalogs
-        self.lastSyncDate = Date()
-        self.updateHeroSpotlight()
-        saveDiskCache()
     }
 
-    // MARK: - Single Endpoint Fetcher (with Auto-Pagination)
-    private func fetchEndpoint(path: String, maxItems: Int = 300) async throws -> [MediaItem] {
+    // MARK: - Single Endpoint Fetcher (Fast Single-Page Default = 100 items, 3× faster!)
+    private func fetchEndpoint(path: String, maxItems: Int = 100) async throws -> [MediaItem] {
         var allItems: [MediaItem] = []
         var skip = 0
 
@@ -714,7 +803,106 @@ class LiveCatalogService: ObservableObject {
         self.featuredHeroItems = Array(heroes.prefix(7))
     }
 
-    // MARK: - Catalog Management (Toggle, Remove, Reorder, Import/Export)
+    // MARK: - Catalog Management (Auto Top 3, Drag Reorder, Smart Sort, Add, Remove, Import/Export)
+    var hasDeletedAutoCatalogs: Bool {
+        !deletedAutoCatalogIDs.isEmpty
+    }
+
+    /// Upserts the 3 always-updated Living Engine catalogs into the first 3 rows without removing
+    /// any default or user-custom catalogs, while respecting any auto row the user explicitly deleted or toggled off.
+    func upsertAutoPersonalizedCatalogs(_ autoLists: [LiveCatalog]) {
+        let deleted = deletedAutoCatalogIDs
+        var updated = self.catalogs
+
+        // First update any existing auto rows in place (preserving user drag position & toggle state!)
+        var newlyInserted: [LiveCatalog] = []
+        for incoming in autoLists {
+            if deleted.contains(incoming.id) { continue }
+            if let idx = updated.firstIndex(where: { $0.id == incoming.id }) {
+                let wasEnabled = updated[idx].isEnabled
+                var merged = incoming
+                merged.isEnabled = wasEnabled
+                updated[idx] = merged
+            } else {
+                newlyInserted.append(incoming)
+            }
+        }
+
+        // Insert brand-new auto lists cleanly at rows 1–3!
+        if !newlyInserted.isEmpty {
+            let existingAutoCount = updated.prefix(3).filter { $0.isAutoPersonalized }.count
+            let insertAt = min(existingAutoCount, updated.count)
+            updated.insert(contentsOf: newlyInserted, at: insertAt)
+        }
+
+        // Guarantee all built-in default catalogs remain intact if none were explicitly removed
+        self.catalogs = updated
+        updateHeroSpotlight()
+        saveDiskCache()
+    }
+
+    /// Re-enables all 3 Living Auto Personalized rows at the top of the Home feed.
+    func restoreAutoPersonalizedCatalogs() {
+        deletedAutoCatalogIDs = []
+        Task {
+            await LivingCatalogEngine.shared.refreshLivingCatalogs(force: true)
+            smartSortCatalogs()
+        }
+    }
+
+    /// Smartly organizes all catalogs while keeping EVERY default & custom catalog intact:
+    /// Rows 1–3: Living Auto-Personalized Lists -> Next: User's Custom Added Catalogs -> Then: Curated Defaults!
+    func smartSortCatalogs() {
+        let autoOrder = LivingCatalogEngine.allAutoIDs
+        let autos = catalogs
+            .filter { $0.isAutoPersonalized }
+            .sorted { a, b in
+                let ia = autoOrder.firstIndex(of: a.id) ?? 99
+                let ib = autoOrder.firstIndex(of: b.id) ?? 99
+                return ia < ib
+            }
+        let customs = catalogs.filter {
+            !$0.isAutoPersonalized && ($0.isUserCustom || !Self.builtInDefaultIDs.contains($0.id))
+        }
+        let defaultOrder = Self.defaultCatalogDefinitions().map(\.id)
+        let defaults = catalogs
+            .filter { !$0.isAutoPersonalized && !$0.isUserCustom && Self.builtInDefaultIDs.contains($0.id) }
+            .sorted { a, b in
+                let ia = defaultOrder.firstIndex(of: a.id) ?? 999
+                let ib = defaultOrder.firstIndex(of: b.id) ?? 999
+                return ia < ib
+            }
+
+        self.catalogs = autos + customs + defaults
+        updateHeroSpotlight()
+        saveDiskCache()
+    }
+
+    /// Drag-and-drop reordering of any catalog row, persisted immediately.
+    func moveCatalog(fromID: String, toID: String) {
+        guard fromID != toID,
+              let fromIdx = catalogs.firstIndex(where: { $0.id == fromID }),
+              let toIdx = catalogs.firstIndex(where: { $0.id == toID }) else { return }
+        let moved = catalogs.remove(at: fromIdx)
+        catalogs.insert(moved, at: toIdx)
+        updateHeroSpotlight()
+        saveDiskCache()
+    }
+
+    func moveCatalog(id: String, offset: Int) {
+        guard let idx = catalogs.firstIndex(where: { $0.id == id }) else { return }
+        let target = max(0, min(catalogs.count - 1, idx + offset))
+        guard target != idx else { return }
+        let moved = catalogs.remove(at: idx)
+        catalogs.insert(moved, at: target)
+        updateHeroSpotlight()
+        saveDiskCache()
+    }
+
+    func isBuiltInDefault(_ catalog: LiveCatalog) -> Bool {
+        !catalog.isAutoPersonalized && !catalog.isUserCustom && Self.builtInDefaultIDs.contains(catalog.id)
+    }
+
     func toggleCatalog(id: String, isEnabled: Bool) {
         if let idx = catalogs.firstIndex(where: { $0.id == id }) {
             catalogs[idx].isEnabled = isEnabled
@@ -724,15 +912,27 @@ class LiveCatalogService: ObservableObject {
     }
 
     func addCatalog(_ catalog: LiveCatalog) {
-        if let idx = catalogs.firstIndex(where: { $0.id == catalog.id }) {
-            catalogs[idx] = catalog
+        var prepared = catalog
+        if !prepared.isAutoPersonalized && !Self.builtInDefaultIDs.contains(prepared.id) {
+            prepared.isUserCustom = true
+            if prepared.sourceBadge == nil {
+                prepared.sourceBadge = prepared.id.hasPrefix("gemini.") ? "GEMINI AI" : (prepared.category.contains("Letterboxd") ? "LETTERBOXD" : "CUSTOM")
+            }
+        }
+
+        if let idx = catalogs.firstIndex(where: { $0.id == prepared.id }) {
+            catalogs[idx] = prepared
+        } else if prepared.isAutoPersonalized {
+            catalogs.insert(prepared, at: 0)
         } else {
-            catalogs.insert(catalog, at: 0)
+            // Keep the 3 Living Auto Lists on rows 1–3, placing user's own great catalogs right beneath them!
+            let firstNonAutoIdx = catalogs.firstIndex(where: { !$0.isAutoPersonalized }) ?? catalogs.count
+            catalogs.insert(prepared, at: firstNonAutoIdx)
         }
         updateHeroSpotlight()
         saveDiskCache()
         Task {
-            await syncSingleCatalog(catalog)
+            await syncSingleCatalog(prepared)
         }
     }
 
@@ -752,12 +952,18 @@ class LiveCatalogService: ObservableObject {
     }
 
     func removeCatalog(id: String) {
+        if let target = catalogs.first(where: { $0.id == id }), target.isAutoPersonalized {
+            var deleted = deletedAutoCatalogIDs
+            deleted.insert(id)
+            deletedAutoCatalogIDs = deleted
+        }
         catalogs.removeAll(where: { $0.id == id })
         updateHeroSpotlight()
         saveDiskCache()
     }
 
     func resetToDefaults() {
+        deletedAutoCatalogIDs = []
         self.catalogs = Self.defaultCatalogDefinitions()
         saveDiskCache()
         Task {

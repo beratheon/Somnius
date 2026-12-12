@@ -108,6 +108,12 @@ struct CommunityAddonTemplate: Identifiable {
     }
 }
 
+enum AddonHealthStatus: Equatable {
+    case checking
+    case online(latencyMs: Int)
+    case offline(reason: String)
+}
+
 // MARK: - Stremio Addon Manager
 @MainActor
 class StremioAddonManager: ObservableObject {
@@ -118,6 +124,7 @@ class StremioAddonManager: ObservableObject {
     @Published private(set) var installedAddons: [InstalledAddon] = []
     @Published var isInstalling: Bool = false
     @Published var lastErrorMessage: String?
+    @Published private(set) var addonHealth: [String: AddonHealthStatus] = [:]
 
     // Verified community streaming add-on templates
     let communityTemplates: [CommunityAddonTemplate] = [
@@ -257,12 +264,11 @@ class StremioAddonManager: ObservableObject {
         await installCommunityStreamingPack(debridKey: clean)
     }
 
-    // MARK: - Install / Uninstall
-    func installAddon(rawUrl: String) async throws -> InstalledAddon {
-        isInstalling = true
-        defer { isInstalling = false }
-
-        var urlString = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+    // MARK: - Install / Uninstall / Batch / Health
+    func normalizeManifestURLString(_ rawUrl: String) -> String {
+        var urlString = rawUrl
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\"'<>"))
         if urlString.hasPrefix("stremio://") {
             urlString = urlString.replacingOccurrences(of: "stremio://", with: "https://")
         }
@@ -276,18 +282,29 @@ class StremioAddonManager: ObservableObject {
                 urlString += "/manifest.json"
             }
         }
+        return urlString.replacingOccurrences(of: "|", with: "%7C")
+    }
+
+    func installAddon(rawUrl: String) async throws -> InstalledAddon {
+        isInstalling = true
+        defer { isInstalling = false }
+
+        let urlString = normalizeManifestURLString(rawUrl)
 
         guard let manifestURL = URL(string: urlString) else {
-            throw NSError(domain: "StremioAddonManager", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid Addon URL."])
+            throw NSError(domain: "StremioAddonManager", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid Add-on Manifest URL."])
         }
 
         var req = URLRequest(url: manifestURL)
-        req.timeoutInterval = 6.0
-        req.setValue("Stremio/4.4.168 (macOS; x86_64)", forHTTPHeaderField: "User-Agent")
+        req.timeoutInterval = 9.0
+        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
 
+        let start = Date()
         let (data, response) = try await URLSession.shared.data(for: req)
+        let latencyMs = max(1, Int(Date().timeIntervalSince(start) * 1000))
         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            throw NSError(domain: "StremioAddonManager", code: 502, userInfo: [NSLocalizedDescriptionKey: "Failed to connect to addon server."])
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 502
+            throw NSError(domain: "StremioAddonManager", code: code, userInfo: [NSLocalizedDescriptionKey: "Add-on server returned HTTP \(code)."])
         }
 
         let manifest = try JSONDecoder().decode(StremioManifest.self, from: data)
@@ -300,7 +317,7 @@ class StremioAddonManager: ObservableObject {
         let newAddon = InstalledAddon(
             id: manifest.id,
             name: manifest.name,
-            description: manifest.description ?? "Community Add-on",
+            description: manifest.description ?? "External Stremio Add-on",
             manifestUrl: urlString,
             transportUrl: transportUrl,
             isEnabled: true,
@@ -310,31 +327,121 @@ class StremioAddonManager: ObservableObject {
             supportedResources: supportedResources
         )
 
-        // Replace if already installed, otherwise append
         if let idx = installedAddons.firstIndex(where: { $0.id == newAddon.id || $0.manifestUrl == newAddon.manifestUrl }) {
             installedAddons[idx] = newAddon
         } else {
             installedAddons.append(newAddon)
         }
 
+        addonHealth[newAddon.id] = .online(latencyMs: latencyMs)
         saveAddons()
+        PlaybackCoordinator.shared.invalidatePrewarmCache()
         return newAddon
+    }
+
+    /// Install multiple external Stremio add-on manifest URLs at once (separated by newlines, commas, or spaces).
+    func installAddonBatch(rawText: String) async -> (installed: [InstalledAddon], failed: [(url: String, reason: String)]) {
+        let separators = CharacterSet.newlines.union(CharacterSet(charactersIn: ","))
+        let candidates = rawText
+            .components(separatedBy: separators)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && ($0.contains(".") || $0.contains("://")) }
+
+        var installed: [InstalledAddon] = []
+        var failed: [(String, String)] = []
+
+        isInstalling = true
+        defer { isInstalling = false }
+
+        for candidate in candidates {
+            do {
+                let addon = try await installAddon(rawUrl: candidate)
+                installed.append(addon)
+            } catch {
+                failed.append((candidate, error.localizedDescription))
+            }
+        }
+        return (installed, failed)
+    }
+
+    /// Exports all installed external add-on manifest URLs as a portable JSON bundle.
+    func exportAddonsBundleJSON() -> String {
+        let urls = installedAddons.map { $0.manifestUrl }
+        if let data = try? JSONSerialization.data(withJSONObject: ["somnius_addons": urls], options: [.prettyPrinted]),
+           let str = String(data: data, encoding: .utf8) {
+            return str
+        }
+        return urls.joined(separator: "\n")
+    }
+
+    /// Imports an add-on bundle JSON (`{"somnius_addons": [...]}` or raw JSON array of URLs or newline list).
+    func importAddonsBundle(rawInput: String) async -> (installed: [InstalledAddon], failed: [(url: String, reason: String)]) {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let data = trimmed.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) {
+            if let dict = obj as? [String: Any], let arr = dict["somnius_addons"] as? [String] {
+                return await installAddonBatch(rawText: arr.joined(separator: "\n"))
+            } else if let arr = obj as? [String] {
+                return await installAddonBatch(rawText: arr.joined(separator: "\n"))
+            }
+        }
+        return await installAddonBatch(rawText: trimmed)
+    }
+
+    /// Pings every installed add-on's manifest concurrently to report live online status and latency.
+    func checkAllAddonHealth() async {
+        let snapshot = installedAddons
+        for addon in snapshot {
+            addonHealth[addon.id] = .checking
+        }
+        await withTaskGroup(of: (String, AddonHealthStatus).self) { group in
+            for addon in snapshot {
+                group.addTask {
+                    let normalized = addon.manifestUrl.replacingOccurrences(of: "|", with: "%7C")
+                    guard let url = URL(string: normalized) else {
+                        return (addon.id, .offline(reason: "Bad URL"))
+                    }
+                    var req = URLRequest(url: url)
+                    req.timeoutInterval = 5.0
+                    let start = Date()
+                    do {
+                        let (_, resp) = try await URLSession.shared.data(for: req)
+                        let ms = max(1, Int(Date().timeIntervalSince(start) * 1000))
+                        if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                            return (addon.id, .online(latencyMs: ms))
+                        }
+                        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                        return (addon.id, .offline(reason: "HTTP \(code)"))
+                    } catch {
+                        return (addon.id, .offline(reason: "Timeout"))
+                    }
+                }
+            }
+            for await (id, status) in group {
+                self.addonHealth[id] = status
+            }
+        }
     }
 
     func removeAddon(id: String) {
         installedAddons.removeAll { $0.id == id }
+        addonHealth.removeValue(forKey: id)
         saveAddons()
+        PlaybackCoordinator.shared.invalidatePrewarmCache()
     }
 
     func removeAllAddons() {
         installedAddons.removeAll()
+        addonHealth.removeAll()
         saveAddons()
+        PlaybackCoordinator.shared.invalidatePrewarmCache()
     }
 
     func toggleAddon(id: String) {
         if let idx = installedAddons.firstIndex(where: { $0.id == id }) {
             installedAddons[idx].isEnabled.toggle()
             saveAddons()
+            PlaybackCoordinator.shared.invalidatePrewarmCache()
         }
     }
 
@@ -459,14 +566,23 @@ class StremioAddonManager: ObservableObject {
         for base in endpoints {
             let cleanBase = base.trimmingCharacters(in: CharacterSet(charactersIn: "/")).replacingOccurrences(of: "|", with: "%7C")
             guard let url = URL(string: "\(cleanBase)/stream/\(typeString)/\(targetID).json") else { continue }
+            let host = url.host ?? addon.name
+            guard let adaptiveTimeout = BandwidthEngine.adaptiveTimeoutSeconds(forHost: host, defaultSeconds: 6.5) else {
+                continue // Circuit breaker open: skip dead/slow host in 0ms
+            }
 
             var req = URLRequest(url: url)
-            req.timeoutInterval = 5.0
+            req.timeoutInterval = adaptiveTimeout
             req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
 
+            let startTime = CFAbsoluteTimeGetCurrent()
             do {
                 let (data, resp) = try await URLSession.shared.data(for: req)
-                guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else { continue }
+                let elapsedMs = max(1, Int((CFAbsoluteTimeGetCurrent() - startTime) * 1000))
+                guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                    BandwidthEngine.recordAddonOutcome(host: host, latencyMs: elapsedMs, succeeded: false, resultCount: 0)
+                    continue
+                }
 
                 let decoded = try JSONDecoder().decode(StreamResponse.self, from: data)
                 if let streams = decoded.streams, !streams.isEmpty {
@@ -484,11 +600,16 @@ class StremioAddonManager: ObservableObject {
 
                         return StreamParser.parse(rawTitle: combinedText, source: addon.name, url: streamURL, infoHash: stream.infoHash, fileIdx: stream.fileIdx, trackers: customTrackers)
                     }
+                    BandwidthEngine.recordAddonOutcome(host: host, latencyMs: elapsedMs, succeeded: true, resultCount: items.count)
                     if !items.isEmpty {
                         return items
                     }
+                } else {
+                    BandwidthEngine.recordAddonOutcome(host: host, latencyMs: elapsedMs, succeeded: true, resultCount: 0)
                 }
             } catch {
+                let elapsedMs = max(1, Int((CFAbsoluteTimeGetCurrent() - startTime) * 1000))
+                BandwidthEngine.recordAddonOutcome(host: host, latencyMs: elapsedMs, succeeded: false, resultCount: 0)
                 continue
             }
         }
@@ -496,10 +617,15 @@ class StremioAddonManager: ObservableObject {
         return []
     }
 
-    // MARK: - Raw Stremio Endpoint Scraper
-    private func queryRawStreamEndpoint(url: URL, source: String? = nil, timeout: TimeInterval = 5.5) async -> [AggregatedLink] {
+    // MARK: - Raw Stremio Endpoint Scraper (Protected by Rust Adaptive Circuit Breaker)
+    private func queryRawStreamEndpoint(url: URL, source: String? = nil, timeout: TimeInterval = 5.0) async -> [AggregatedLink] {
+        let host = url.host ?? (source ?? "addon")
+        guard let adaptiveTimeout = BandwidthEngine.adaptiveTimeoutSeconds(forHost: host, defaultSeconds: timeout) else {
+            return [] // Circuit breaker open: skip dead/slow host immediately!
+        }
+
         var req = URLRequest(url: url)
-        req.timeoutInterval = timeout
+        req.timeoutInterval = adaptiveTimeout
         req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
 
         struct StreamItem: Decodable {
@@ -515,14 +641,22 @@ class StremioAddonManager: ObservableObject {
             let streams: [StreamItem]?
         }
 
+        let startTime = CFAbsoluteTimeGetCurrent()
         do {
             let (data, resp) = try await URLSession.shared.data(for: req)
-            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return [] }
+            let elapsedMs = max(1, Int((CFAbsoluteTimeGetCurrent() - startTime) * 1000))
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                BandwidthEngine.recordAddonOutcome(host: host, latencyMs: elapsedMs, succeeded: false, resultCount: 0)
+                return []
+            }
 
             let decoded = try JSONDecoder().decode(StreamResponse.self, from: data)
-            guard let streams = decoded.streams, !streams.isEmpty else { return [] }
+            guard let streams = decoded.streams, !streams.isEmpty else {
+                BandwidthEngine.recordAddonOutcome(host: host, latencyMs: elapsedMs, succeeded: true, resultCount: 0)
+                return []
+            }
 
-            return streams.compactMap { stream -> AggregatedLink? in
+            let parsed: [AggregatedLink] = streams.compactMap { stream -> AggregatedLink? in
                 let titleText = stream.title ?? stream.name ?? "Community Stream"
                 let descText = stream.description ?? ""
                 let nameText = stream.name ?? "Community Stream"
@@ -545,7 +679,11 @@ class StremioAddonManager: ObservableObject {
 
                 return StreamParser.parse(rawTitle: combinedText, source: finalSource, url: streamURL, infoHash: stream.infoHash, fileIdx: stream.fileIdx, trackers: customTrackers)
             }
+            BandwidthEngine.recordAddonOutcome(host: host, latencyMs: elapsedMs, succeeded: true, resultCount: parsed.count)
+            return parsed
         } catch {
+            let elapsedMs = max(1, Int((CFAbsoluteTimeGetCurrent() - startTime) * 1000))
+            BandwidthEngine.recordAddonOutcome(host: host, latencyMs: elapsedMs, succeeded: false, resultCount: 0)
             return []
         }
     }

@@ -1,1190 +1,1310 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
+// MARK: - Full-Window Somnius Profile & Setup Page (Matches Global Editorial Cinema GUI)
 struct AccountSetupView: View {
     var onComplete: () -> Void
+    var onDismiss: (() -> Void)? = nil
 
     @ObservedObject private var accountManager = AccountManager.shared
     @ObservedObject private var addonManager = StremioAddonManager.shared
+    @ObservedObject private var bandwidthEngine = BandwidthEngine.shared
     @ObservedObject private var adManager = AdPlacementManager.shared
+    @ObservedObject private var letterboxdEngine = LetterboxdImportEngine.shared
 
     @State private var isCreatingNewProfile: Bool = false
-    @State private var step: Int = 1 // 1: Profile, 2: Preferences, 3: Add-ons, 4: Engine, 5: Auto-Play
+    @State private var isManagingProfiles: Bool = false
+    @State private var step: Int = 1 // 1: Identity, 2: Engine & Speed, 3: External Add-ons
 
-    // Profile form state
+    // Step 1: Identity & Taste
     @State private var profileName: String = ""
-    @State private var selectedIcon: String = "person.fill"
+    @State private var selectedIcon: String = "moon.stars.fill"
     @State private var selectedColor: String = "purple"
     @State private var preferredQuality: String = "4k"
     @State private var preferredLanguage: String = "en"
+    @State private var letterboxdUsernameInput: String = LetterboxdImportEngine.shared.profile?.username ?? ""
 
-    // Engine choice (Classic vs Debrid)
+    // Step 2: Engine & Bandwidth
     @State private var isDebridMode: Bool = false
-    @State private var debridApiKeyInput: String = "" // Isolated per profile!
+    @State private var debridApiKeyInput: String = ""
     @State private var isVerifyingDebrid: Bool = false
     @State private var debridStatusMessage: String? = nil
-
-    // Auto-Play Preferences form state
-    @State private var autoPlayQuality: String = Config.autoPlayPreferredQuality
     @State private var autoPlayPreferHDR: Bool = Config.autoPlayPreferHDR
     @State private var autoPlayPreferDolbyVision: Bool = Config.autoPlayPreferDolbyVision
     @State private var autoPlayPreferSurround: Bool = Config.autoPlayPreferSurround
-    @State private var autoPlayMaxSize: Double = Config.autoPlayMaxGbSize
     @State private var autoPlayCachedOnly: Bool = Config.autoPlayCachedOnly
 
-    // Addon install state in onboarding
-    @State private var isInstallingCommunityPack: Bool = false
-    @State private var hasInstalledCommunityPack: Bool = false
-    @State private var customAddonUrlInput: String = ""
-    @State private var addonInstallError: String? = nil
+    // Step 3: External Add-ons
+    @State private var batchAddonInput: String = ""
+    @State private var addonStatusMessage: String? = nil
+    @State private var addonStatusIsError: Bool = false
+    @State private var isInstallingPack: Bool = false
+    @State private var installingTemplateID: String? = nil
+    @State private var showCustomManifestInput: Bool = false
+
+    private var hasActiveInstalledAddon: Bool {
+        addonManager.installedAddons.contains(where: { $0.isEnabled })
+    }
+
+    private var isShowingCreationFlow: Bool {
+        isCreatingNewProfile || accountManager.accounts.isEmpty
+    }
+
+    private func matchingInstalledAddon(for template: CommunityAddonTemplate) -> InstalledAddon? {
+        let templateHost = URL(string: template.manifestUrl)?.host?.lowercased()
+        return addonManager.installedAddons.first { addon in
+            if addon.id == template.id || addon.manifestUrl == template.manifestUrl {
+                return true
+            }
+            if let tHost = templateHost,
+               let aHost = URL(string: addon.manifestUrl)?.host?.lowercased(),
+               !tHost.isEmpty, aHost == tHost {
+                return true
+            }
+            return addon.name.lowercased() == template.name.lowercased()
+        }
+    }
+
+    #if os(macOS)
+    @State private var escMonitor: Any? = nil
+    #endif
+
+    private var effectiveProfileName: String {
+        let trimmed = profileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        let macFirst = NSFullUserName().split(separator: " ").first.map(String.init) ?? ""
+        return macFirst.isEmpty ? "Somnius" : macFirst
+    }
 
     var body: some View {
         ZStack {
-            // Dark Cinema Acrylic Background
-            Color(red: 0.05, green: 0.05, blue: 0.06)
+            // Exact Global Somnius Atmosphere Backdrop (seamless with main app)
+            AmbientCinemaBackdrop()
+
+            // Subtle dark scrim so the full-window page sits clearly above everything
+            Color.black.opacity(0.45)
                 .ignoresSafeArea()
 
-            // Dynamic Ambient Backlight
-            RadialGradient(
-                colors: [
-                    AccountManager.colorForName(selectedColor).opacity(0.18),
-                    SoftTone.mist.color.opacity(0.06),
-                    Color.clear
-                ],
-                center: .top,
-                startRadius: 40,
-                endRadius: 750
-            )
-            .ignoresSafeArea()
+            VStack(spacing: 0) {
+                // Top Bar matching Somnius Global Header
+                topCinemaBar
 
-            if !isCreatingNewProfile && !accountManager.accounts.isEmpty {
-                profileSwitcherScreen
-            } else {
-                profileCreationFlow
+                if !isCreatingNewProfile && !accountManager.accounts.isEmpty {
+                    profileSelectionPage
+                        .transition(.opacity)
+                } else {
+                    profileCreationPage
+                        .transition(.opacity)
+                }
             }
         }
-        .frame(minWidth: 880, idealWidth: 940, minHeight: 650, idealHeight: 720)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .preferredColorScheme(.dark)
         .onAppear {
+            if profileName.isEmpty {
+                let macFirst = NSFullUserName().split(separator: " ").first.map(String.init) ?? ""
+                if !macFirst.isEmpty { profileName = macFirst }
+            }
+            installEscMonitor()
             Task {
                 await adManager.maybeShowAd(for: .setupScreen)
             }
         }
-    }
-
-    // MARK: - 1. Profile Switcher Screen ("Who's Watching?")
-    private var profileSwitcherScreen: some View {
-        VStack(spacing: 40) {
-            // Logo & Title
-            VStack(spacing: 12) {
-                ZStack {
-                    Circle()
-                        .fill(
-                            RadialGradient(
-                                gradient: Gradient(colors: [Color.white, Color(white: 0.85)]),
-                                center: .center,
-                                startRadius: 2,
-                                endRadius: 12
-                            )
-                        )
-                        .frame(width: 32, height: 32)
-                        .shadow(color: Color.white.opacity(0.5), radius: 8, x: 0, y: 0)
-                }
-
-                Text("Who's Watching?")
-                    .font(.custom("Baskerville", size: 36))
-                    .foregroundColor(.white)
-
-                Text("Select your profile to continue with your personal watch history and preferences.")
-                    .font(.custom("Helvetica", size: 14))
-                    .foregroundColor(.white.opacity(0.6))
-            }
-
-            // Profiles Row
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 28) {
-                    ForEach(accountManager.accounts) { account in
-                        Button(action: {
-                            onComplete()
-                            accountManager.switchAccountWithTransition(account)
-                        }) {
-                            VStack(spacing: 16) {
-                                ZStack {
-                                    RoundedRectangle(cornerRadius: 24, style: .continuous)
-                                        .fill(AccountManager.colorForName(account.avatarColor).opacity(0.25))
-                                        .frame(width: 130, height: 130)
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                                                .stroke(AccountManager.colorForName(account.avatarColor).opacity(0.6), lineWidth: 2)
-                                        )
-                                        .shadow(color: AccountManager.colorForName(account.avatarColor).opacity(0.3), radius: 12, x: 0, y: 6)
-
-                                    Image(systemName: account.avatarIcon)
-                                        .font(.system(size: 48))
-                                        .foregroundColor(AccountManager.colorForName(account.avatarColor))
-                                }
-
-                                VStack(spacing: 4) {
-                                    Text(account.username)
-                                        .font(.custom("Helvetica", size: 15).weight(.semibold))
-                                        .foregroundColor(.white)
-
-                                    Text(account.setupMode == "debrid" ? "Turbo Engine" : "Classic Engine")
-                                        .font(.custom("Helvetica", size: 11))
-                                        .foregroundColor(.white.opacity(0.5))
-                                }
-                            }
-                        }
-                        .buttonStyle(PlainButtonStyle())
-                    }
-
-                    // Add Profile Card
-                    Button(action: {
-                        resetForm()
-                        isCreatingNewProfile = true
-                    }) {
-                        VStack(spacing: 16) {
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                                    .strokeBorder(Color.white.opacity(0.18), style: StrokeStyle(lineWidth: 2, dash: [6]))
-                                    .frame(width: 130, height: 130)
-
-                                Image(systemName: "plus")
-                                    .font(.system(size: 38))
-                                    .foregroundColor(.white.opacity(0.6))
-                            }
-
-                            Text("Add Profile")
-                                .font(.custom("Helvetica", size: 14).weight(.medium))
-                                .foregroundColor(.white.opacity(0.7))
-                        }
-                    }
-                    .buttonStyle(PlainButtonStyle())
-                }
-                .padding(.horizontal, 40)
-            }
-            .frame(height: 200)
-
-            // Guest Quick Launch
-            Button(action: {
-                let guest = accountManager.createAccount(
-                    username: "Guest",
-                    avatarIcon: "person.crop.circle.badge.questionmark",
-                    avatarColor: "cyan",
-                    setupMode: "classic",
-                    debridApiKey: nil,
-                    isGuest: true
-                )
-                onComplete()
-            }) {
-                HStack(spacing: 8) {
-                    Image(systemName: "person.fill.badge.plus")
-                    Text("Continue as Quick Guest")
-                }
-                .font(.custom("Helvetica", size: 13))
-                .foregroundColor(.white.opacity(0.6))
-                .padding(.horizontal, 20)
-                .padding(.vertical, 8)
-                .background(Color.white.opacity(0.06))
-                .cornerRadius(20)
-            }
-            .buttonStyle(PlainButtonStyle())
+        .onDisappear {
+            removeEscMonitor()
         }
     }
 
-    // MARK: - 2. Profile Creation Wizard
-    private var profileCreationFlow: some View {
-        VStack(spacing: 24) {
-            // Top Bar
-            HStack {
-                if !accountManager.accounts.isEmpty {
-                    Button(action: {
-                        isCreatingNewProfile = false
-                    }) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "chevron.left")
-                            Text("Back to Profiles")
-                        }
-                        .font(.subheadline)
-                        .foregroundColor(.white.opacity(0.7))
-                    }
-                    .buttonStyle(PlainButtonStyle())
-                }
-                Spacer()
-                // 5-Step Indicator
-                HStack(spacing: 8) {
-                    stepCircle(num: 1, title: "Profile")
-                    Divider().frame(width: 14, height: 1).background(Color.white.opacity(0.2))
-                    stepCircle(num: 2, title: "Preferences")
-                    Divider().frame(width: 14, height: 1).background(Color.white.opacity(0.2))
-                    stepCircle(num: 3, title: "Add-ons")
-                    Divider().frame(width: 14, height: 1).background(Color.white.opacity(0.2))
-                    stepCircle(num: 4, title: "Engine")
-                    Divider().frame(width: 14, height: 1).background(Color.white.opacity(0.2))
-                    stepCircle(num: 5, title: "Auto-Play")
-                }
-                Spacer()
-                Text("").frame(width: 80)
-            }
-            .padding(.horizontal, 36)
-            .padding(.top, 20)
+    // MARK: - Top Header Bar (Mirrors Main Somnius Shell)
+    private var topCinemaBar: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 11) {
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            gradient: Gradient(colors: [Color.white, Color(white: 0.84)]),
+                            center: .center,
+                            startRadius: 2,
+                            endRadius: 10
+                        )
+                    )
+                    .frame(width: 19, height: 19)
+                    .shadow(color: Color.white.opacity(0.5), radius: 6)
 
-            // Step Content
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(spacing: 24) {
-                    if step == 1 {
-                        step1IdentityView
-                    } else if step == 2 {
-                        step2PreferencesView
-                    } else if step == 3 {
-                        step3AddonsView
-                    } else if step == 4 {
-                        step4SpeedEngineView
-                    } else {
-                        step5AutoPlayView
-                    }
-                }
-                .frame(maxWidth: 820)
-                .padding(.horizontal, 10)
-            }
-
-            // Navigation Controls
-            HStack(spacing: 16) {
-                if step > 1 {
-                    Button("Back") {
-                        withAnimation { step -= 1 }
-                    }
-                    .font(.custom("Helvetica", size: 14).weight(.bold))
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, 10)
-                    .background(Color.white.opacity(0.1))
+                Text("Somnius")
+                    .font(.custom("Baskerville", size: 24))
                     .foregroundColor(.white)
-                    .cornerRadius(10)
-                    .buttonStyle(PlainButtonStyle())
+                    .tracking(0.6)
+            }
+
+            if isCreatingNewProfile && !accountManager.accounts.isEmpty {
+                Text("·")
+                    .foregroundColor(.white.opacity(0.3))
+                Button(action: {
+                    withAnimation(.easeInOut(duration: 0.22)) {
+                        isCreatingNewProfile = false
+                    }
+                }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text("All Profiles")
+                            .font(.system(size: 12.5, weight: .medium))
+                    }
+                    .foregroundColor(.white.opacity(0.65))
+                }
+                .buttonStyle(.plain)
+            }
+
+            Spacer()
+
+            if isShowingCreationFlow {
+                // Minimalist 3-Step Hairline Indicator
+                HStack(spacing: 14) {
+                    stepIndicator(num: 1, title: "Identity")
+                    Rectangle().fill(Color.white.opacity(0.14)).frame(width: 16, height: 1)
+                    stepIndicator(num: 2, title: "Engine")
+                    Rectangle().fill(Color.white.opacity(0.14)).frame(width: 16, height: 1)
+                    stepIndicator(num: 3, title: "Add-ons")
+                }
+                Spacer()
+            }
+
+            if let onDismiss = onDismiss, accountManager.activeAccount != nil {
+                Button(action: onDismiss) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10.5, weight: .bold))
+                        Text("Close")
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                    .foregroundColor(.white.opacity(0.75))
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 7)
+                    .background(Color.white.opacity(0.07))
+                    .clipShape(Capsule())
+                    .overlay(Capsule().stroke(Color.white.opacity(0.12), lineWidth: 0.8))
+                }
+                .buttonStyle(.plain)
+            } else if isShowingCreationFlow && hasActiveInstalledAddon {
+                Button("Skip") {
+                    finalizeAccountCreation()
+                }
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundColor(.white.opacity(0.5))
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 34)
+        .padding(.top, 30)
+        .padding(.bottom, 16)
+    }
+
+    // MARK: - Full-Page Profile Selector ("Who's Watching?")
+    private var profileSelectionPage: some View {
+        VStack(spacing: 0) {
+            Spacer()
+
+            VStack(spacing: 38) {
+                VStack(spacing: 10) {
+                    Text("PROFILES")
+                        .font(.system(size: 10, weight: .bold))
+                        .tracking(2.2)
+                        .foregroundColor(.white.opacity(0.45))
+
+                    Text("Who's Watching?")
+                        .font(.custom("Baskerville", size: 42))
+                        .foregroundColor(.white)
+
+                    Text("Select a profile to load its personal watchlist, cinema DNA, and cloud engine.")
+                        .font(.system(size: 13.5))
+                        .foregroundColor(.white.opacity(0.5))
+                }
+
+                // Centered Glass Monolith Profile Cards
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 20) {
+                        ForEach(accountManager.accounts) { account in
+                            SomniusProfileCard(
+                                account: account,
+                                isActive: accountManager.activeAccount?.id == account.id,
+                                isManaging: isManagingProfiles,
+                                canDelete: accountManager.accounts.count > 1,
+                                onSelect: {
+                                    onComplete()
+                                    accountManager.switchAccountWithTransition(account)
+                                },
+                                onDelete: {
+                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                        accountManager.deleteAccount(id: account.id)
+                                    }
+                                }
+                            )
+                        }
+
+                        // Matching Glass "New Profile" Card
+                        NewProfileGlassCard {
+                            resetForm()
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                isCreatingNewProfile = true
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 48)
+                    .padding(.vertical, 14)
+                }
+                .frame(maxWidth: 980, maxHeight: 230)
+
+                // Quiet Footer Actions
+                HStack(spacing: 20) {
+                    if accountManager.accounts.count > 1 {
+                        Button(action: {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                isManagingProfiles.toggle()
+                            }
+                        }) {
+                            Text(isManagingProfiles ? "Done" : "Manage Profiles")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundColor(isManagingProfiles ? .white : .white.opacity(0.55))
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 7)
+                                .background(Color.white.opacity(isManagingProfiles ? 0.14 : 0.05))
+                                .clipShape(Capsule())
+                                .overlay(Capsule().stroke(Color.white.opacity(0.10), lineWidth: 0.8))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Button(action: {
+                        _ = accountManager.createAccount(
+                            username: "Guest",
+                            avatarIcon: "person.fill",
+                            avatarColor: "slate",
+                            setupMode: "classic",
+                            debridApiKey: nil,
+                            isGuest: true
+                        )
+                        onComplete()
+                    }) {
+                        Text("Continue as Guest")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundColor(.white.opacity(0.5))
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 7)
+                            .background(Color.white.opacity(0.04))
+                            .clipShape(Capsule())
+                            .overlay(Capsule().stroke(Color.white.opacity(0.09), lineWidth: 0.8))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Spacer()
+            Spacer()
+        }
+    }
+
+    // MARK: - Editorial Minimalist 3-Step Creation Page
+    private var profileCreationPage: some View {
+        VStack(spacing: 0) {
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 28) {
+                    if step == 1 {
+                        step1EditorialIdentity
+                    } else if step == 2 {
+                        step2EditorialEngine
+                    } else {
+                        step3EditorialAddons
+                    }
+                }
+                .frame(maxWidth: 620)
+                .padding(.horizontal, 28)
+                .padding(.top, 20)
+                .padding(.bottom, 32)
+            }
+
+            // Clean Bottom Navigation Dock
+            HStack {
+                if step > 1 {
+                    Button(action: {
+                        withAnimation(.easeInOut(duration: 0.22)) { step -= 1 }
+                    }) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold))
+                            Text("Back")
+                        }
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(.white.opacity(0.75))
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 10)
+                        .background(Color.white.opacity(0.06))
+                        .clipShape(Capsule())
+                        .overlay(Capsule().stroke(Color.white.opacity(0.12), lineWidth: 0.8))
+                    }
+                    .buttonStyle(.plain)
                 }
 
                 Spacer()
 
-                if step < 5 {
-                    Button("Continue") {
-                        withAnimation { step += 1 }
+                if step < 3 {
+                    Button(action: {
+                        withAnimation(.easeInOut(duration: 0.22)) { step += 1 }
+                    }) {
+                        HStack(spacing: 7) {
+                            Text("Continue")
+                            Image(systemName: "arrow.right").font(.system(size: 11.5, weight: .bold))
+                        }
+                        .font(.system(size: 13.5, weight: .bold))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 28)
+                        .padding(.vertical, 11)
+                        .background(Color.white)
+                        .clipShape(Capsule())
                     }
-                    .font(.custom("Helvetica", size: 14).weight(.bold))
-                    .padding(.horizontal, 30)
-                    .padding(.vertical, 10)
-                    .background(profileName.isEmpty ? Color.gray.opacity(0.3) : SoftTone.mist.color.opacity(0.18))
-                    .foregroundColor(profileName.isEmpty ? .white.opacity(0.5) : SoftTone.mist.color)
-                    .cornerRadius(10)
-                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(profileName.isEmpty ? Color.clear : SoftTone.mist.color.opacity(0.35), lineWidth: 0.8))
-                    .buttonStyle(PlainButtonStyle())
-                    .disabled(profileName.isEmpty)
+                    .buttonStyle(.plain)
+                    .shiningRise(tint: .white, isWhitePlay: true)
                 } else {
-                    // Final Step (Auto-Play Tuning) Buttons
-                    Button(action: finalizeAccountCreation) {
-                        Text("Skip with Defaults")
-                            .font(.custom("Helvetica", size: 13))
-                            .foregroundColor(.white.opacity(0.6))
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 10)
+                    if !hasActiveInstalledAddon {
+                        Text("Install at least one add-on to continue")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(SoftTone.sand.color.opacity(0.85))
+                            .padding(.trailing, 8)
                     }
-                    .buttonStyle(PlainButtonStyle())
 
                     Button(action: finalizeAccountCreation) {
-                        HStack(spacing: 8) {
-                            Image(systemName: "sparkles")
-                            Text("Complete & Enter Somnius")
+                        HStack(spacing: 7) {
+                            Text("Enter Somnius")
+                            Image(systemName: "arrow.right").font(.system(size: 11.5, weight: .bold))
                         }
-                        .font(.custom("Helvetica", size: 14).weight(.bold))
-                        .padding(.horizontal, 28)
-                        .padding(.vertical, 12)
-                        .background(SoftTone.mist.color.opacity(0.22))
-                        .foregroundColor(SoftTone.mist.color)
-                        .cornerRadius(12)
-                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(SoftTone.mist.color.opacity(0.35), lineWidth: 0.8))
+                        .font(.system(size: 13.5, weight: .bold))
+                        .foregroundColor(hasActiveInstalledAddon ? .black : .white.opacity(0.4))
+                        .padding(.horizontal, 30)
+                        .padding(.vertical, 11)
+                        .background(hasActiveInstalledAddon ? Color.white : Color.white.opacity(0.10))
+                        .clipShape(Capsule())
                     }
-                    .buttonStyle(PlainButtonStyle())
+                    .buttonStyle(.plain)
+                    .disabled(!hasActiveInstalledAddon)
                 }
             }
-            .frame(maxWidth: 820)
-            .padding(.horizontal, 36)
+            .frame(maxWidth: 620)
+            .padding(.horizontal, 28)
+            .padding(.vertical, 18)
 
-            // Non-Intrusive Sponsored Ad Banner (Requirement 3)
             if let ad = adManager.activeSetupAd, adManager.isAdsEnabled {
                 AdBannerCardView(ad: ad, placement: .setupScreen) {
                     adManager.dismissAd(for: .setupScreen)
                 }
-                .frame(maxWidth: 820)
-                .padding(.horizontal, 36)
-                .padding(.bottom, 10)
-                .transition(.opacity)
+                .frame(maxWidth: 620)
+                .padding(.horizontal, 28)
+                .padding(.bottom, 12)
             }
         }
     }
 
-    // MARK: - Step 1: Identity (Name & Avatar)
-    private var step1IdentityView: some View {
-        VStack(spacing: 24) {
-            VStack(spacing: 6) {
-                Text("Create Your Somnius Profile")
-                    .font(.custom("Baskerville", size: 28))
-                    .foregroundColor(.white)
-                Text("Customize your avatar and display name.")
-                    .font(.custom("Helvetica", size: 14))
-                    .foregroundColor(.white.opacity(0.6))
-            }
-
-            // Big Live Avatar Preview
-            ZStack {
-                Circle()
-                    .fill(AccountManager.colorForName(selectedColor).opacity(0.2))
-                    .frame(width: 96, height: 96)
-                    .overlay(
-                        Circle()
-                            .stroke(AccountManager.colorForName(selectedColor), lineWidth: 3)
-                    )
-                    .shadow(color: AccountManager.colorForName(selectedColor).opacity(0.4), radius: 12, x: 0, y: 4)
-
-                Image(systemName: selectedIcon)
-                    .font(.system(size: 40))
-                    .foregroundColor(AccountManager.colorForName(selectedColor))
-            }
-
-            // Profile Name Field
+    // MARK: - Step 1: Identity & Viewing Taste
+    private var step1EditorialIdentity: some View {
+        VStack(alignment: .leading, spacing: 26) {
             VStack(alignment: .leading, spacing: 6) {
-                Text("Profile Name")
-                    .font(.custom("Helvetica", size: 12).weight(.bold))
-                    .foregroundColor(.white.opacity(0.8))
-
-                TextField("Enter profile name...", text: $profileName)
-                    .textFieldStyle(PlainTextFieldStyle())
-                    .font(.custom("Helvetica", size: 15))
-                    .padding(12)
-                    .background(Color.white.opacity(0.06))
-                    .cornerRadius(10)
-                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.12), lineWidth: 1))
+                Text("STEP 01 · IDENTITY")
+                    .font(.system(size: 10, weight: .bold))
+                    .tracking(1.8)
+                    .foregroundColor(SoftTone.sand.color)
+                Text("Create Your Profile")
+                    .font(.custom("Baskerville", size: 34))
+                    .foregroundColor(.white)
+                Text("Your watchlist, watch history, and display preferences stay private to this profile.")
+                    .font(.system(size: 13))
+                    .foregroundColor(.white.opacity(0.5))
             }
-            .frame(maxWidth: 420)
 
-            // Avatar Icon Picker
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Choose Icon")
-                    .font(.custom("Helvetica", size: 12).weight(.bold))
-                    .foregroundColor(.white.opacity(0.8))
+            // Minimalist Medallion + Name Input Row
+            HStack(spacing: 20) {
+                ZStack {
+                    Circle()
+                        .fill(AccountManager.colorForName(selectedColor).opacity(0.16))
+                        .frame(width: 72, height: 72)
+                    Circle()
+                        .stroke(Color.white.opacity(0.18), lineWidth: 1)
+                        .frame(width: 72, height: 72)
+                    Image(systemName: selectedIcon)
+                        .font(.system(size: 28, weight: .medium))
+                        .foregroundColor(.white.opacity(0.92))
+                }
 
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 12) {
-                        ForEach(AccountManager.availableAvatarIcons, id: \.self) { icon in
-                            Button(action: { selectedIcon = icon }) {
-                                ZStack {
-                                    Circle()
-                                        .fill(selectedIcon == icon ? Color.white.opacity(0.2) : Color.white.opacity(0.05))
-                                        .frame(width: 44, height: 44)
-                                        .overlay(
-                                            Circle().stroke(selectedIcon == icon ? Color.white : Color.clear, lineWidth: 2)
-                                        )
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("NAME")
+                        .font(.system(size: 10, weight: .bold))
+                        .tracking(1.4)
+                        .foregroundColor(.white.opacity(0.42))
 
-                                    Image(systemName: icon)
-                                        .font(.system(size: 18))
-                                        .foregroundColor(selectedIcon == icon ? .white : .white.opacity(0.6))
-                                }
+                    TextField("Your name", text: $profileName)
+                        .textFieldStyle(.plain)
+                        .font(.custom("Baskerville", size: 22))
+                        .foregroundColor(.white)
+                        .padding(.bottom, 6)
+                        .overlay(
+                            VStack {
+                                Spacer()
+                                Rectangle().fill(Color.white.opacity(0.16)).frame(height: 1)
                             }
-                            .buttonStyle(PlainButtonStyle())
+                        )
+                        .onSubmit {
+                            withAnimation { step = 2 }
+                        }
+                }
+            }
+            .padding(22)
+            .background(Color.white.opacity(0.035))
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Color.white.opacity(0.09), lineWidth: 1))
+
+            // Icon & Muted Tone Selection
+            VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("EMBLEM")
+                        .font(.system(size: 10, weight: .bold))
+                        .tracking(1.4)
+                        .foregroundColor(.white.opacity(0.42))
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(AccountManager.availableAvatarIcons, id: \.self) { icon in
+                                Button(action: { selectedIcon = icon }) {
+                                    Image(systemName: icon)
+                                        .font(.system(size: 14.5, weight: .medium))
+                                        .foregroundColor(selectedIcon == icon ? .black : .white.opacity(0.65))
+                                        .frame(width: 36, height: 36)
+                                        .background(selectedIcon == icon ? Color.white : Color.white.opacity(0.05))
+                                        .clipShape(Circle())
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
                     }
-                    .padding(.horizontal, 4)
-                }
-            }
-            .frame(maxWidth: 420)
-
-            // Accent Color Picker
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Theme Color")
-                    .font(.custom("Helvetica", size: 12).weight(.bold))
-                    .foregroundColor(.white.opacity(0.8))
-
-                HStack(spacing: 12) {
-                    ForEach(AccountManager.availableAvatarColors, id: \.self) { colorName in
-                        Button(action: { selectedColor = colorName }) {
-                            Circle()
-                                .fill(AccountManager.colorForName(colorName))
-                                .frame(width: 32, height: 32)
-                                .overlay(
-                                    Circle().stroke(Color.white, lineWidth: selectedColor == colorName ? 3 : 0)
-                                )
-                                .scaleEffect(selectedColor == colorName ? 1.15 : 1.0)
-                                .animation(.spring(response: 0.2), value: selectedColor)
-                        }
-                        .buttonStyle(PlainButtonStyle())
-                    }
-                }
-            }
-            .frame(maxWidth: 420)
-        }
-    }
-
-    // MARK: - Step 2: Preferences (Quality & Language)
-    private var step2PreferencesView: some View {
-        VStack(spacing: 28) {
-            VStack(spacing: 6) {
-                Text("Playback Preferences")
-                    .font(.custom("Baskerville", size: 28))
-                    .foregroundColor(.white)
-                Text("Set your preferred resolution target and default subtitles.")
-                    .font(.custom("Helvetica", size: 14))
-                    .foregroundColor(.white.opacity(0.6))
-            }
-
-            VStack(spacing: 20) {
-                // Resolution Selector
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Target Resolution Priority")
-                        .font(.custom("Helvetica", size: 13).weight(.bold))
-                        .foregroundColor(.white.opacity(0.8))
-
-                    HStack(spacing: 12) {
-                        qualityOption(title: "4K Ultra HD", subtitle: "2160p HDR / Dolby Vision", tag: "4k")
-                        qualityOption(title: "1080p FHD", subtitle: "Full High Definition", tag: "1080p")
-                        qualityOption(title: "720p HD", subtitle: "Bandwidth Saver", tag: "720p")
-                    }
                 }
 
-                // Subtitle Language Selector
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Preferred Subtitles")
-                        .font(.custom("Helvetica", size: 13).weight(.bold))
-                        .foregroundColor(.white.opacity(0.8))
+                Divider().background(Color.white.opacity(0.07))
 
-                    HStack(spacing: 12) {
-                        languageOption(name: "English", code: "en")
-                        languageOption(name: "Turkish", code: "tr")
-                        languageOption(name: "French", code: "fr")
-                        languageOption(name: "German", code: "de")
-                        languageOption(name: "Spanish", code: "es")
-                    }
-                }
-            }
-            .frame(maxWidth: 580)
-        }
-    }
-
-    // MARK: - Step 3: Dedicated Community Add-ons Step
-    private var step3AddonsView: some View {
-        VStack(spacing: 20) {
-            VStack(spacing: 6) {
-                Text("Community Add-ons")
-                    .font(.custom("Baskerville", size: 28))
-                    .foregroundColor(.white)
-                Text("Somnius is an agnostic media player shell. Community add-ons provide decentralized index searching.")
-                    .font(.custom("Helvetica", size: 13))
-                    .foregroundColor(.white.opacity(0.6))
-                    .multilineTextAlignment(.center)
-            }
-
-            // Community Pack 1-Click Card
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 12) {
-                    ZStack {
-                        Circle()
-                            .fill(SoftTone.mist.color.opacity(0.18))
-                            .frame(width: 44, height: 44)
-                        Image(systemName: "puzzlepiece.extension.fill")
-                            .font(.system(size: 20))
-                            .foregroundColor(SoftTone.mist.color)
-                    }
-
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Community Add-ons Pack")
-                            .font(.custom("Helvetica", size: 15).weight(.bold))
-                            .foregroundColor(.white)
-                        Text("Torrentio, Zilean (KnightCrawler), Bitmagnet (MediaFusion), OpenSubtitles")
-                            .font(.custom("Helvetica", size: 12))
-                            .foregroundColor(.white.opacity(0.6))
-                    }
-
+                HStack {
+                    Text("SUBTLE TINT")
+                        .font(.system(size: 10, weight: .bold))
+                        .tracking(1.4)
+                        .foregroundColor(.white.opacity(0.42))
                     Spacer()
-
-                    if hasInstalledCommunityPack || !addonManager.installedAddons.isEmpty {
-                        HStack(spacing: 5) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundColor(.green)
-                            Text("Ready")
-                                .font(.caption.bold())
-                                .foregroundColor(.green)
+                    HStack(spacing: 10) {
+                        ForEach(AccountManager.availableAvatarColors, id: \.self) { colorName in
+                            Button(action: { selectedColor = colorName }) {
+                                Circle()
+                                    .fill(AccountManager.colorForName(colorName).opacity(0.75))
+                                    .frame(width: 20, height: 20)
+                                    .overlay(
+                                        Circle().stroke(Color.white, lineWidth: selectedColor == colorName ? 2 : 0)
+                                            .padding(-3)
+                                    )
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(Color.green.opacity(0.12))
+                    }
+                }
+            }
+            .padding(20)
+            .background(Color.white.opacity(0.035))
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Color.white.opacity(0.09), lineWidth: 1))
+
+            // Quality & Subtitles (Clean Single Card)
+            VStack(alignment: .leading, spacing: 16) {
+                HStack {
+                    Text("TARGET QUALITY")
+                        .font(.system(size: 10, weight: .bold))
+                        .tracking(1.4)
+                        .foregroundColor(.white.opacity(0.42))
+                    Spacer()
+                    HStack(spacing: 6) {
+                        editorialPill("4K UHD", isSelected: preferredQuality == "4k") { preferredQuality = "4k" }
+                        editorialPill("1080p", isSelected: preferredQuality == "1080p") { preferredQuality = "1080p" }
+                        editorialPill("720p", isSelected: preferredQuality == "720p") { preferredQuality = "720p" }
+                    }
+                }
+
+                Divider().background(Color.white.opacity(0.07))
+
+                HStack {
+                    Text("SUBTITLES")
+                        .font(.system(size: 10, weight: .bold))
+                        .tracking(1.4)
+                        .foregroundColor(.white.opacity(0.42))
+                    Spacer()
+                    HStack(spacing: 6) {
+                        editorialPill("English", isSelected: preferredLanguage == "en") { preferredLanguage = "en" }
+                        editorialPill("Turkish", isSelected: preferredLanguage == "tr") { preferredLanguage = "tr" }
+                        editorialPill("French", isSelected: preferredLanguage == "fr") { preferredLanguage = "fr" }
+                        editorialPill("German", isSelected: preferredLanguage == "de") { preferredLanguage = "de" }
+                        editorialPill("Spanish", isSelected: preferredLanguage == "es") { preferredLanguage = "es" }
+                    }
+                }
+            }
+            .padding(20)
+            .background(Color.white.opacity(0.035))
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Color.white.opacity(0.09), lineWidth: 1))
+
+            // Letterboxd Personalization Card (Optional — Auto-Updates Every Launch!)
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 10) {
+                    HStack(spacing: 3.5) {
+                        Circle().fill(Color(red: 1.0, green: 0.50, blue: 0.0)).frame(width: 7, height: 7)
+                        Circle().fill(Color(red: 0.0, green: 0.88, blue: 0.33)).frame(width: 7, height: 7)
+                        Circle().fill(Color(red: 0.25, green: 0.74, blue: 0.96)).frame(width: 7, height: 7)
+                    }
+                    Text("PERSONALIZE WITH LETTERBOXD")
+                        .font(.system(size: 10, weight: .bold))
+                        .tracking(1.4)
+                        .foregroundColor(.white.opacity(0.55))
+                    Text("OPTIONAL")
+                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.35))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.white.opacity(0.06))
+                        .clipShape(Capsule())
+                    Spacer()
+                    if let lb = letterboxdEngine.profile {
+                        Text(lb.username != nil ? "✓ @\(lb.username!) (\(lb.totalLogged))" : "✓ \(lb.totalLogged) films")
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .foregroundColor(SoftTone.sage.color)
+                    }
+                }
+
+                Text("Enter your Letterboxd username to calibrate your Cinema DNA and top 3 live personalized lists automatically on every launch.")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.white.opacity(0.48))
+
+                HStack(spacing: 8) {
+                    HStack(spacing: 5) {
+                        Text("letterboxd.com/")
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.38))
+                        TextField("username", text: $letterboxdUsernameInput)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12.5, weight: .medium, design: .monospaced))
+                            .foregroundColor(.white)
+                            .onSubmit {
+                                Task { await letterboxdEngine.syncUsername(letterboxdUsernameInput) }
+                            }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8.5)
+                    .background(Color.white.opacity(0.05))
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.white.opacity(0.12), lineWidth: 0.8))
+
+                    Button(action: {
+                        Task { await letterboxdEngine.syncUsername(letterboxdUsernameInput) }
+                    }) {
+                        HStack(spacing: 5) {
+                            if letterboxdEngine.isImporting { ProgressView().controlSize(.mini).tint(.black) }
+                            Text(letterboxdEngine.profile?.username != nil ? "Synced" : "Connect")
+                        }
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 15)
+                        .padding(.vertical, 8.5)
+                        .background(letterboxdUsernameInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Color.white.opacity(0.25) : Color.white)
                         .clipShape(Capsule())
                     }
+                    .buttonStyle(.plain)
+                    .disabled(letterboxdEngine.isImporting || letterboxdUsernameInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    Button(action: {
+                        letterboxdEngine.presentFileImporterAndImport()
+                    }) {
+                        Text(".zip / .csv")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.75))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 8.5)
+                            .background(Color.white.opacity(0.07))
+                            .clipShape(Capsule())
+                            .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.8))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(letterboxdEngine.isImporting)
+                    .help("Optional: import full Letterboxd export .zip or .csv")
                 }
 
-                // Badges
-                HStack(spacing: 8) {
-                    addonBadge(name: "Torrentio", icon: "bolt.fill")
-                    addonBadge(name: "Zilean", icon: "shield.fill")
-                    addonBadge(name: "Bitmagnet", icon: "waveform.path.ecg")
-                    addonBadge(name: "OpenSubtitles", icon: "captions.bubble.fill")
+                if let lb = letterboxdEngine.profile, lb.needsOneTimeFullArchiveBackfill, let total = lb.remoteReportedTotalFilms {
+                    HStack(spacing: 8) {
+                        Text("Detected \(total) films — export your 1-time .zip to load all \(total) stars & logs:")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(SoftTone.sand.color)
+                        Spacer()
+                        Button("Export ↗") {
+                            NSWorkspace.shared.open(LetterboxdImportEngine.officialExportURL)
+                        }
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(SoftTone.sand.color)
+                        .clipShape(Capsule())
+                        .buttonStyle(.plain)
+                    }
+                    .padding(9)
+                    .background(SoftTone.sand.color.opacity(0.10))
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                 }
 
-                // 1-Click Install Button
-                Button(action: {
+                if let msg = letterboxdEngine.statusMessage {
+                    Text(msg)
+                        .font(.system(size: 11))
+                        .foregroundColor(letterboxdEngine.statusIsError ? SoftTone.rose.color : SoftTone.sage.color)
+                }
+            }
+            .padding(20)
+            .background(Color.white.opacity(0.035))
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(letterboxdEngine.isConnected ? SoftTone.sage.color.opacity(0.32) : Color.white.opacity(0.09), lineWidth: 1))
+            .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
+                LetterboxdImportEngine.extractDroppedFileURLs(from: providers) { urls in
+                    guard !urls.isEmpty else { return }
                     Task {
-                        isInstallingCommunityPack = true
-                        await addonManager.installCommunityStreamingPack(debridKey: debridApiKeyInput)
-                        isInstallingCommunityPack = false
-                        hasInstalledCommunityPack = true
-                    }
-                }) {
-                    HStack(spacing: 8) {
-                        if isInstallingCommunityPack {
-                            ProgressView()
-                                .scaleEffect(0.7)
-                                .tint(.black)
-                            Text("Installing Community Add-ons...")
-                        } else if hasInstalledCommunityPack || !addonManager.installedAddons.isEmpty {
-                            Image(systemName: "arrow.clockwise")
-                            Text("Reinstall / Update Community Add-ons")
-                        } else {
-                            Image(systemName: "arrow.down.circle.fill")
-                            Text("Install Community Add-ons Pack (1-Click)")
+                        await letterboxdEngine.importFromFileURLs(urls)
+                        if let syncedUser = letterboxdEngine.profile?.username, !syncedUser.isEmpty {
+                            letterboxdUsernameInput = syncedUser
                         }
                     }
-                    .font(.custom("Helvetica", size: 13).weight(.bold))
-                    .foregroundColor((hasInstalledCommunityPack || !addonManager.installedAddons.isEmpty) ? .white : .black)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 11)
-                    .background((hasInstalledCommunityPack || !addonManager.installedAddons.isEmpty) ? Color.white.opacity(0.12) : Color.white)
-                    .cornerRadius(10)
                 }
-                .buttonStyle(PlainButtonStyle())
-                .disabled(isInstallingCommunityPack)
+                return true
             }
-            .padding(18)
-            .background(Color.white.opacity(0.04))
-            .cornerRadius(14)
-            .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.white.opacity(0.09), lineWidth: 1))
-
-            // Custom Addon Manifest Link (Optional)
-            DisclosureGroup("Add Custom Add-on URL (Manifest)") {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        TextField("https://.../manifest.json", text: $customAddonUrlInput)
-                            .textFieldStyle(PlainTextFieldStyle())
-                            .font(.system(size: 12, design: .monospaced))
-                            .padding(9)
-                            .background(Color.white.opacity(0.06))
-                            .cornerRadius(8)
-                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.12), lineWidth: 1))
-
-                        Button("Install") {
-                            let urlStr = customAddonUrlInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard let url = URL(string: urlStr) else {
-                                addonInstallError = "Invalid manifest URL"
-                                return
-                            }
-                            Task {
-                                do {
-                                    _ = try await addonManager.installAddon(rawUrl: urlStr)
-                                    customAddonUrlInput = ""
-                                    addonInstallError = nil
-                                    hasInstalledCommunityPack = true
-                                } catch {
-                                    addonInstallError = error.localizedDescription
-                                }
-                            }
-                        }
-                        .font(.caption.bold())
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 9)
-                        .background(SoftTone.mist.color.opacity(0.18))
-                        .foregroundColor(SoftTone.mist.color)
-                        .cornerRadius(8)
-                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(SoftTone.mist.color.opacity(0.35), lineWidth: 0.8))
-                    }
-
-                    if let err = addonInstallError {
-                        Text(err).font(.caption).foregroundColor(.red)
-                    }
-                }
-                .padding(.top, 8)
-            }
-            .font(.custom("Helvetica", size: 12))
-            .foregroundColor(.white.opacity(0.7))
-            .padding(14)
-            .background(Color.white.opacity(0.03))
-            .cornerRadius(12)
         }
-        .frame(maxWidth: 720)
     }
 
-    // MARK: - Step 4: Engine Performance (Speed Choice)
-    private var step4SpeedEngineView: some View {
-        VStack(spacing: 20) {
-            VStack(spacing: 6) {
-                Text("Choose Engine Performance")
-                    .font(.custom("Baskerville", size: 28))
+    // MARK: - Step 2: Delivery Engine & Rust Bandwidth Profile
+    private var step2EditorialEngine: some View {
+        VStack(alignment: .leading, spacing: 22) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("STEP 02 · ENGINE & SPEED")
+                    .font(.system(size: 10, weight: .bold))
+                    .tracking(1.8)
+                    .foregroundColor(SoftTone.mist.color)
+                Text("Delivery & Connection")
+                    .font(.custom("Baskerville", size: 34))
                     .foregroundColor(.white)
-                Text("Select your preferred delivery engine for this profile. You can change this anytime.")
-                    .font(.custom("Helvetica", size: 13))
-                    .foregroundColor(.white.opacity(0.6))
+                Text("Somnius's native Rust engine adapts stream ranking and buffering to your real internet speed.")
+                    .font(.system(size: 13))
+                    .foregroundColor(.white.opacity(0.5))
             }
 
-            // Two Choice Big Step
-            HStack(alignment: .top, spacing: 16) {
-                // Choice 1: Classic Speed (Standard Engine)
-                Button(action: {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        isDebridMode = false
-                    }
-                }) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack {
-                            ZStack {
-                                Circle()
-                                    .fill(Color.white.opacity(0.1))
-                                    .frame(width: 36, height: 36)
-                                Image(systemName: "network")
-                                    .font(.system(size: 16))
-                                    .foregroundColor(.white)
-                            }
-                            Spacer()
-                            Text("Standard Speed")
-                                .font(.system(size: 9, weight: .bold))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(Color.white.opacity(0.1))
-                                .foregroundColor(.white.opacity(0.7))
-                                .clipShape(Capsule())
-                        }
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Classic Engine")
-                                .font(.custom("Helvetica", size: 16).weight(.bold))
-                                .foregroundColor(.white)
-                            Text("Decentralized Media Swarm")
-                                .font(.custom("Helvetica", size: 12))
-                                .foregroundColor(.white.opacity(0.5))
-                        }
-
-                        VStack(alignment: .leading, spacing: 6) {
-                            bulletItem("Zero accounts or tokens required")
-                            bulletItem("Direct network distribution")
-                            bulletItem("High-throughput multi-stream delivery")
-                        }
-                        .padding(.top, 4)
-
-                        Spacer()
-
-                        HStack {
-                            Text(!isDebridMode ? "✓ Selected Engine" : "Select Classic")
-                                .font(.caption.bold())
-                                .foregroundColor(!isDebridMode ? .green : .white.opacity(0.6))
-                            Spacer()
-                        }
-                    }
-                    .padding(16)
-                    .frame(maxWidth: .infinity, minHeight: 210)
-                    .background(!isDebridMode ? Color.white.opacity(0.08) : Color.white.opacity(0.03))
-                    .cornerRadius(14)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14)
-                            .stroke(!isDebridMode ? Color.white.opacity(0.4) : Color.white.opacity(0.08), lineWidth: !isDebridMode ? 2 : 1)
-                    )
+            // Minimal Monochrome Engine Cards
+            HStack(spacing: 14) {
+                editorialEngineCard(
+                    title: "Classic",
+                    subtitle: "Direct & P2P swarm playback with zero accounts",
+                    isSelected: !isDebridMode
+                ) {
+                    withAnimation(.easeInOut(duration: 0.18)) { isDebridMode = false }
                 }
-                .buttonStyle(PlainButtonStyle())
 
-                // Choice 2: Turbo Speed (Debrid Engine)
-                Button(action: {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        isDebridMode = true
-                    }
-                }) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack {
-                            ZStack {
-                                Circle()
-                                    .fill(Color(red: 0.18, green: 0.8, blue: 0.55).opacity(0.2))
-                                    .frame(width: 36, height: 36)
-                                Image(systemName: "bolt.fill")
-                                    .font(.system(size: 16))
-                                    .foregroundColor(Color(red: 0.22, green: 0.82, blue: 0.6))
-                            }
-                            Spacer()
-                            Text("1 Gbps Lightning")
-                                .font(.system(size: 9, weight: .bold))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(Color(red: 0.18, green: 0.8, blue: 0.55).opacity(0.18))
-                                .foregroundColor(Color(red: 0.25, green: 0.88, blue: 0.65))
-                                .clipShape(Capsule())
-                        }
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Turbo Engine")
-                                .font(.custom("Helvetica", size: 16).weight(.bold))
-                                .foregroundColor(.white)
-                            Text("Instant Cached Cloud Line")
-                                .font(.custom("Helvetica", size: 12))
-                                .foregroundColor(.white.opacity(0.5))
-                        }
-
-                        VStack(alignment: .leading, spacing: 6) {
-                            bulletItem("Instant 4K UHD Remux & Dolby Vision")
-                            bulletItem("Uncapped 1 Gbps direct pipe (no buffering)")
-                            bulletItem("Instant seek without loading delays")
-                        }
-                        .padding(.top, 4)
-
-                        Spacer()
-
-                        HStack {
-                            Text(isDebridMode ? "✓ Selected Engine" : "Select Turbo")
-                                .font(.caption.bold())
-                                .foregroundColor(isDebridMode ? Color(red: 0.22, green: 0.82, blue: 0.6) : .white.opacity(0.6))
-                            Spacer()
-                        }
-                    }
-                    .padding(16)
-                    .frame(maxWidth: .infinity, minHeight: 210)
-                    .background(isDebridMode ? Color(red: 0.18, green: 0.8, blue: 0.55).opacity(0.08) : Color.white.opacity(0.03))
-                    .cornerRadius(14)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14)
-                            .stroke(isDebridMode ? Color(red: 0.18, green: 0.8, blue: 0.55).opacity(0.6) : Color.white.opacity(0.08), lineWidth: isDebridMode ? 2 : 1)
-                    )
+                editorialEngineCard(
+                    title: "Real-Debrid Cloud",
+                    subtitle: "Cached HTTP CDN delivery for instant 4K HDR",
+                    isSelected: isDebridMode
+                ) {
+                    withAnimation(.easeInOut(duration: 0.18)) { isDebridMode = true }
                 }
-                .buttonStyle(PlainButtonStyle())
             }
 
-            // If Turbo Engine is selected, show Token Input & Affiliate Banner
             if isDebridMode {
-                VStack(alignment: .leading, spacing: 14) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Connect Debrid Token (for \(profileName.isEmpty ? "this profile" : profileName))")
-                            .font(.custom("Helvetica", size: 13).weight(.bold))
-                            .foregroundColor(.white)
-                        Text("Enter your API key below. Each profile in Somnius can have its own separate account.")
-                            .font(.custom("Helvetica", size: 11))
-                            .foregroundColor(.white.opacity(0.55))
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("API TOKEN")
+                            .font(.system(size: 10, weight: .bold))
+                            .tracking(1.4)
+                            .foregroundColor(.white.opacity(0.45))
+                        Spacer()
+                        Button("Find Token ↗") {
+                            NSWorkspace.shared.open(Config.realDebridApiTokenUrl)
+                        }
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(SoftTone.mist.color)
+                        .buttonStyle(.plain)
                     }
 
                     HStack(spacing: 8) {
-                        SecureField("Paste Real-Debrid API Key...", text: $debridApiKeyInput)
-                            .textFieldStyle(PlainTextFieldStyle())
-                            .font(.system(size: 12, design: .monospaced))
-                            .padding(10)
-                            .background(Color.white.opacity(0.06))
-                            .cornerRadius(8)
-                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.12), lineWidth: 1))
-
-                        if let clipboard = NSPasteboard.general.string(forType: .string), !clipboard.isEmpty {
-                            Button("Paste") {
-                                debridApiKeyInput = clipboard.trimmingCharacters(in: .whitespacesAndNewlines)
-                            }
-                            .font(.caption.bold())
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
-                            .background(Color.white.opacity(0.08))
+                        SecureField("Paste Real-Debrid API key…", text: $debridApiKeyInput)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12.5, design: .monospaced))
                             .foregroundColor(.white)
-                            .cornerRadius(8)
-                            .buttonStyle(PlainButtonStyle())
-                        }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background(Color.white.opacity(0.05))
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.white.opacity(0.12), lineWidth: 0.8))
 
                         Button(action: verifyAndApplyDebridKey) {
-                            HStack(spacing: 4) {
-                                if isVerifyingDebrid {
-                                    ProgressView().scaleEffect(0.6)
-                                }
-                                Text("Connect")
+                            HStack(spacing: 5) {
+                                if isVerifyingDebrid { ProgressView().controlSize(.mini).tint(.black) }
+                                Text("Verify")
                             }
-                            .font(.custom("Helvetica", size: 12).weight(.bold))
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(debridApiKeyInput.isEmpty ? Color.gray.opacity(0.3) : SoftTone.mist.color.opacity(0.18))
-                            .foregroundColor(debridApiKeyInput.isEmpty ? .white.opacity(0.5) : SoftTone.mist.color)
-                            .cornerRadius(8)
-                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(debridApiKeyInput.isEmpty ? Color.clear : SoftTone.mist.color.opacity(0.35), lineWidth: 0.8))
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(.black)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 9)
+                            .background(debridApiKeyInput.isEmpty ? Color.white.opacity(0.25) : Color.white)
+                            .clipShape(Capsule())
                         }
-                        .buttonStyle(PlainButtonStyle())
+                        .buttonStyle(.plain)
                         .disabled(debridApiKeyInput.isEmpty || isVerifyingDebrid)
                     }
 
                     if let msg = debridStatusMessage {
                         Text(msg)
-                            .font(.caption)
-                            .foregroundColor(msg.contains("✓") ? .green : (msg.contains("⚠️") ? .yellow : .red))
-                            .lineLimit(nil)
-                            .fixedSize(horizontal: false, vertical: true)
+                            .font(.system(size: 11.5))
+                            .foregroundColor(msg.contains("✓") ? SoftTone.sage.color : SoftTone.sand.color)
                     }
-
-                    // Authentic Real-Debrid Affiliate Banner & Partner Card (ID: 10141263)
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(spacing: 12) {
-                            ZStack {
-                                Circle()
-                                    .stroke(
-                                        AngularGradient(
-                                            gradient: Gradient(colors: [
-                                                Color(red: 0.18, green: 0.8, blue: 0.55),
-                                                Color(red: 0.12, green: 0.65, blue: 0.95),
-                                                Color(red: 0.18, green: 0.8, blue: 0.55)
-                                            ]),
-                                            center: .center
-                                        ),
-                                        lineWidth: 3
-                                    )
-                                    .frame(width: 32, height: 32)
-                                Circle()
-                                    .fill(Color(red: 0.06, green: 0.06, blue: 0.08))
-                                    .frame(width: 18, height: 18)
-                            }
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    HStack(spacing: 0) {
-                                        Text("Real").font(.custom("Helvetica", size: 14).weight(.bold)).foregroundColor(.white)
-                                        Text("Debrid").font(.custom("Helvetica", size: 14).weight(.black)).foregroundColor(Color(red: 0.22, green: 0.82, blue: 0.6))
-                                    }
-                                    Text("HIGH-SPEED CLOUD CACHE")
-                                        .font(.system(size: 8, weight: .bold))
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 2)
-                                        .background(Color(red: 0.18, green: 0.8, blue: 0.55).opacity(0.18))
-                                        .foregroundColor(Color(red: 0.25, green: 0.88, blue: 0.65))
-                                        .clipShape(Capsule())
-                                }
-
-                                Text("Get instant 1Gbps cloud caching, 4K UHD Remux, Dolby Vision & eliminate all buffering.")
-                                    .font(.custom("Helvetica", size: 11))
-                                    .foregroundColor(.white.opacity(0.6))
-                            }
-
-                            Spacer()
-
-                            Button(action: {
-                                NSWorkspace.shared.open(Config.realDebridAffiliateUrl)
-                            }) {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "bolt.fill").font(.system(size: 10))
-                                    Text("Get Real-Debrid")
-                                    Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .bold))
-                                }
-                                .font(.custom("Helvetica", size: 11).weight(.bold))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(
-                                    LinearGradient(
-                                        colors: [Color(red: 0.18, green: 0.8, blue: 0.55), Color(red: 0.1, green: 0.62, blue: 0.9)],
-                                        startPoint: .leading,
-                                        endPoint: .trailing
-                                    )
-                                )
-                                .foregroundColor(.black)
-                                .cornerRadius(7)
-                            }
-                            .buttonStyle(PlainButtonStyle())
-                        }
-
-                        Divider().background(Color.white.opacity(0.08))
-
-                        HStack {
-                            Text("Starting at ~$3/mo • 1 Gbps Cloud Bandwidth")
-                                .font(.system(size: 10))
-                                .foregroundColor(.white.opacity(0.5))
-                            Spacer()
-                            Button(action: {
-                                NSWorkspace.shared.open(Config.realDebridApiTokenUrl)
-                            }) {
-                                HStack(spacing: 3) {
-                                    Text("Find your API Token")
-                                    Image(systemName: "arrow.up.right")
-                                }
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundColor(.cyan)
-                            }
-                            .buttonStyle(PlainButtonStyle())
-                        }
-                    }
-                    .padding(12)
-                    .background(Color(red: 0.12, green: 0.14, blue: 0.18).opacity(0.55))
-                    .cornerRadius(10)
-                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(red: 0.18, green: 0.8, blue: 0.55).opacity(0.2), lineWidth: 1))
                 }
-                .padding(16)
-                .background(Color.white.opacity(0.04))
-                .cornerRadius(14)
-                .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.white.opacity(0.08), lineWidth: 1))
+                .padding(18)
+                .background(Color.white.opacity(0.035))
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.10), lineWidth: 1))
             }
+
+            // Rust Bandwidth Orientation Bar
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("CONNECTION SPEED")
+                            .font(.system(size: 10, weight: .bold))
+                            .tracking(1.4)
+                            .foregroundColor(.white.opacity(0.45))
+                        Text("Orients stream bitrates and libmpv buffer size automatically")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.white.opacity(0.48))
+                    }
+                    Spacer()
+                    Button(action: {
+                        Task { await bandwidthEngine.measureBandwidth() }
+                    }) {
+                        HStack(spacing: 5) {
+                            if bandwidthEngine.isMeasuring {
+                                ProgressView().controlSize(.mini)
+                            }
+                            Text(bandwidthEngine.isMeasuring ? "Testing…" : "Auto-Detect")
+                        }
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.85))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color.white.opacity(0.08))
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                HStack(spacing: 8) {
+                    ForEach([15.0, 24.0, 50.0, 100.0, 250.0], id: \.self) { mbps in
+                        let sel = Int(bandwidthEngine.configuredBandwidthMbps.rounded()) == Int(mbps)
+                        editorialPill(mbps >= 250 ? "250+" : "\(Int(mbps)) Mbps", isSelected: sel) {
+                            bandwidthEngine.autoDetectBandwidth = false
+                            bandwidthEngine.configuredBandwidthMbps = mbps
+                        }
+                    }
+                    Spacer()
+                    Text("\(Int(bandwidthEngine.effectiveBandwidthMbps)) Mbps")
+                        .font(.system(size: 12.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(SoftTone.sage.color)
+                }
+
+                Divider().background(Color.white.opacity(0.07))
+
+                HStack(spacing: 18) {
+                    Toggle("Dolby Vision", isOn: $autoPlayPreferDolbyVision).toggleStyle(.switch)
+                    Toggle("HDR10+", isOn: $autoPlayPreferHDR).toggleStyle(.switch)
+                    Toggle("Surround", isOn: $autoPlayPreferSurround).toggleStyle(.switch)
+                }
+                .font(.system(size: 12))
+            }
+            .padding(20)
+            .background(Color.white.opacity(0.035))
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Color.white.opacity(0.09), lineWidth: 1))
         }
-        .frame(maxWidth: 780)
     }
 
-    // MARK: - Step 5: Auto-Play Preferences
-    private var step5AutoPlayView: some View {
-        VStack(spacing: 24) {
-            VStack(spacing: 6) {
-                Text("Auto-Play Preferences")
-                    .font(.custom("Baskerville", size: 28))
+    // MARK: - Step 3: External Add-ons Hub (Required before entering Somnius; none shown active until installed)
+    private var step3EditorialAddons: some View {
+        let installedCount = addonManager.installedAddons.filter { $0.isEnabled }.count
+        let matchedTemplateAddonIDs = Set(addonManager.communityTemplates.compactMap { matchingInstalledAddon(for: $0)?.id })
+        let customAddons = addonManager.installedAddons.filter { !matchedTemplateAddonIDs.contains($0.id) }
+
+        return VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("STEP 03 · ADD-ONS (REQUIRED)")
+                    .font(.system(size: 10, weight: .bold))
+                    .tracking(1.8)
+                    .foregroundColor(SoftTone.lavender.color)
+                Text("Install Add-ons")
+                    .font(.custom("Baskerville", size: 34))
                     .foregroundColor(.white)
-                Text("Configure your default one-click playback settings. When you click Play, Somnius automatically chooses the highest quality stream matching your hardware.")
-                    .font(.custom("Helvetica", size: 13))
-                    .foregroundColor(.white.opacity(0.6))
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 580)
-            }
-
-            VStack(spacing: 20) {
-                // Resolution Target
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Target Resolution")
-                        .font(.custom("Helvetica", size: 13).weight(.bold))
-                        .foregroundColor(.white.opacity(0.8))
-
-                    HStack(spacing: 12) {
-                        Button(action: { autoPlayQuality = "4k" }) {
-                            VStack(spacing: 4) {
-                                Text("4K UHD")
-                                    .font(.custom("Helvetica", size: 14).weight(.bold))
-                                    .foregroundColor(autoPlayQuality == "4k" ? .white : .white.opacity(0.7))
-                                Text("2160p HDR / DV")
-                                    .font(.custom("Helvetica", size: 10))
-                                    .foregroundColor(.white.opacity(0.5))
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 14)
-                            .background(autoPlayQuality == "4k" ? SoftTone.sand.color.opacity(0.18) : Color.white.opacity(0.05))
-                            .cornerRadius(10)
-                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(autoPlayQuality == "4k" ? SoftTone.sand.color : Color.clear, lineWidth: 1.5))
-                        }
-                        .buttonStyle(PlainButtonStyle())
-
-                        Button(action: { autoPlayQuality = "1080p" }) {
-                            VStack(spacing: 4) {
-                                Text("1080p FHD")
-                                    .font(.custom("Helvetica", size: 14).weight(.bold))
-                                    .foregroundColor(autoPlayQuality == "1080p" ? .white : .white.opacity(0.7))
-                                Text("Full High Definition")
-                                    .font(.custom("Helvetica", size: 10))
-                                    .foregroundColor(.white.opacity(0.5))
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 14)
-                            .background(autoPlayQuality == "1080p" ? SoftTone.mist.color.opacity(0.18) : Color.white.opacity(0.05))
-                            .cornerRadius(10)
-                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(autoPlayQuality == "1080p" ? SoftTone.mist.color : Color.clear, lineWidth: 1.5))
-                        }
-                        .buttonStyle(PlainButtonStyle())
-
-                        Button(action: { autoPlayQuality = "720p" }) {
-                            VStack(spacing: 4) {
-                                Text("720p HD")
-                                    .font(.custom("Helvetica", size: 14).weight(.bold))
-                                    .foregroundColor(autoPlayQuality == "720p" ? .white : .white.opacity(0.7))
-                                Text("Bandwidth Saver")
-                                    .font(.custom("Helvetica", size: 10))
-                                    .foregroundColor(.white.opacity(0.5))
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 14)
-                            .background(autoPlayQuality == "720p" ? SoftTone.sage.color.opacity(0.18) : Color.white.opacity(0.05))
-                            .cornerRadius(10)
-                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(autoPlayQuality == "720p" ? SoftTone.sage.color : Color.clear, lineWidth: 1.5))
-                        }
-                        .buttonStyle(PlainButtonStyle())
-                    }
-                }
-
-                // Audio & Display Hardware Toggles
-                VStack(spacing: 12) {
-                    Toggle("Prefer Dolby Vision (Optimized for Apple Silicon XDR)", isOn: $autoPlayPreferDolbyVision)
-                        .toggleStyle(.switch)
-                    Toggle("Prefer HDR10 / EDR High Dynamic Range", isOn: $autoPlayPreferHDR)
-                        .toggleStyle(.switch)
-                    Toggle("Prefer 5.1 / 7.1 / Dolby Atmos Surround Audio", isOn: $autoPlayPreferSurround)
-                        .toggleStyle(.switch)
-                }
-                .padding(16)
-                .background(Color.white.opacity(0.04))
-                .cornerRadius(12)
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.08), lineWidth: 1))
-
-                // Instant Cached Streams Only Toggle
-                VStack(alignment: .leading, spacing: 6) {
-                    Toggle("Instant Cached Streams Only", isOn: $autoPlayCachedOnly)
-                        .toggleStyle(.switch)
-                    Text("Auto-play strictly selects pre-cached, zero-buffer streams to ensure immediate, crash-free playback. Alternative sources remain accessible anytime in the player.")
-                        .font(.custom("Helvetica", size: 11))
-                        .foregroundColor(.white.opacity(0.55))
-                }
-                .padding(16)
-                .background(Color.white.opacity(0.04))
-                .cornerRadius(12)
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.08), lineWidth: 1))
-
-                // Max File Size Limit
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("Maximum Stream File Size Guard")
-                            .font(.custom("Helvetica", size: 13).weight(.bold))
-                            .foregroundColor(.white.opacity(0.8))
-                        Spacer()
-                        Text(autoPlayMaxSize == 0 ? "Unlimited" : "\(Int(autoPlayMaxSize)) GB")
-                            .font(.custom("Helvetica", size: 13).weight(.bold))
-                            .foregroundColor(SoftTone.mist.color)
-                    }
-
-                    Picker("", selection: $autoPlayMaxSize) {
-                        Text("8 GB").tag(8.0)
-                        Text("15 GB").tag(15.0)
-                        Text("25 GB").tag(25.0)
-                        Text("No Limit").tag(0.0)
-                    }
-                    .pickerStyle(.segmented)
-                }
-                .padding(16)
-                .background(Color.white.opacity(0.04))
-                .cornerRadius(12)
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.08), lineWidth: 1))
-            }
-            .frame(maxWidth: 580)
-        }
-    }
-
-    private func bulletItem(_ text: String) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: "circle.fill")
-                .font(.system(size: 4))
-                .foregroundColor(.white.opacity(0.4))
-            Text(text)
-                .font(.system(size: 11))
-                .foregroundColor(.white.opacity(0.65))
-        }
-    }
-
-    private func qualityOption(title: String, subtitle: String, tag: String) -> some View {
-        Button(action: { preferredQuality = tag }) {
-            VStack(spacing: 4) {
-                Text(title)
-                    .font(.custom("Helvetica", size: 14).weight(.bold))
-                    .foregroundColor(preferredQuality == tag ? .white : .white.opacity(0.7))
-                Text(subtitle)
-                    .font(.custom("Helvetica", size: 10))
+                Text("Somnius bundles no media providers. Install the community add-ons below — or paste your own Stremio v3 manifest URL — before continuing.")
+                    .font(.system(size: 13))
                     .foregroundColor(.white.opacity(0.5))
             }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 14)
-            .background(preferredQuality == tag ? SoftTone.mist.color.opacity(0.18) : Color.white.opacity(0.05))
-            .cornerRadius(10)
+
+            // Primary 1-Click Community Add-ons Bar
+            HStack(spacing: 12) {
+                Button(action: {
+                    Task {
+                        isInstallingPack = true
+                        addonStatusMessage = nil
+                        await addonManager.installCommunityStreamingPack(debridKey: isDebridMode ? debridApiKeyInput : nil)
+                        await addonManager.checkAllAddonHealth()
+                        isInstallingPack = false
+                        addonStatusIsError = false
+                        addonStatusMessage = "Installed \(addonManager.installedAddons.count) community add-ons."
+                    }
+                }) {
+                    HStack(spacing: 8) {
+                        if isInstallingPack {
+                            ProgressView().controlSize(.small).tint(.black)
+                            Text("Installing Community Add-ons…")
+                        } else {
+                            Image(systemName: "arrow.down.circle.fill")
+                                .font(.system(size: 13, weight: .bold))
+                            Text(installedCount == 0 ? "Install Community Add-ons" : "Reinstall All Community Add-ons")
+                        }
+                    }
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 10)
+                    .background(Color.white)
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(isInstallingPack || addonManager.isInstalling)
+
+                Spacer()
+
+                if installedCount > 0 {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(SoftTone.sage.color)
+                            .frame(width: 6, height: 6)
+                        Text("\(installedCount) Active")
+                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                            .foregroundColor(SoftTone.sage.color)
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 5.5)
+                    .background(SoftTone.sage.color.opacity(0.12))
+                    .clipShape(Capsule())
+
+                    Button("Ping Health") {
+                        Task { await addonManager.checkAllAddonHealth() }
+                    }
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(.white.opacity(0.65))
+                    .buttonStyle(.plain)
+                } else {
+                    Text("None Installed Yet")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.white.opacity(0.4))
+                }
+            }
+
+            if let msg = addonStatusMessage {
+                Text(msg)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(addonStatusIsError ? SoftTone.rose.color : SoftTone.sage.color)
+            }
+
+            // Individual Community Add-ons List (Clearly Inactive until actually installed!)
+            VStack(alignment: .leading, spacing: 8) {
+                Text("COMMUNITY ADD-ONS")
+                    .font(.system(size: 10, weight: .bold))
+                    .tracking(1.4)
+                    .foregroundColor(.white.opacity(0.42))
+
+                ForEach(addonManager.communityTemplates) { template in
+                    let installedAddon = matchingInstalledAddon(for: template)
+                    let isInstalled = installedAddon != nil
+                    let isEnabled = installedAddon?.isEnabled ?? false
+                    let isInstallingThis = installingTemplateID == template.id
+
+                    HStack(spacing: 14) {
+                        Circle()
+                            .fill(isEnabled ? SoftTone.sage.color : Color.white.opacity(0.16))
+                            .frame(width: 7, height: 7)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 8) {
+                                Text(template.name)
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .foregroundColor(isInstalled ? .white : .white.opacity(0.75))
+
+                                if let addon = installedAddon, let h = addonManager.addonHealth[addon.id] {
+                                    healthBadge(h)
+                                } else if !isInstalled {
+                                    Text("Not Installed")
+                                        .font(.system(size: 9.5, weight: .medium))
+                                        .foregroundColor(.white.opacity(0.35))
+                                }
+                            }
+                            Text(template.description)
+                                .font(.system(size: 11.5))
+                                .foregroundColor(.white.opacity(0.45))
+                                .lineLimit(1)
+                        }
+
+                        Spacer()
+
+                        if let addon = installedAddon {
+                            Toggle("", isOn: Binding(
+                                get: { addon.isEnabled },
+                                set: { _ in addonManager.toggleAddon(id: addon.id) }
+                            ))
+                            .toggleStyle(.switch)
+                            .labelsHidden()
+                            .scaleEffect(0.8)
+
+                            Button(action: { addonManager.removeAddon(id: addon.id) }) {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                    .foregroundColor(.white.opacity(0.5))
+                                    .frame(width: 24, height: 24)
+                                    .background(Color.white.opacity(0.06))
+                                    .clipShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            Button(action: {
+                                installSingleTemplate(template)
+                            }) {
+                                HStack(spacing: 5) {
+                                    if isInstallingThis {
+                                        ProgressView().controlSize(.mini)
+                                    }
+                                    Text(isInstallingThis ? "Installing…" : "Install")
+                                }
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundColor(.white.opacity(0.9))
+                                .padding(.horizontal, 13)
+                                .padding(.vertical, 6)
+                                .background(Color.white.opacity(0.08))
+                                .clipShape(Capsule())
+                                .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.8))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isInstallingThis || isInstallingPack)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .background(Color.white.opacity(isEnabled ? 0.055 : 0.025))
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(isEnabled ? SoftTone.sage.color.opacity(0.28) : Color.white.opacity(0.07), lineWidth: 1)
+                    )
+                }
+            }
+
+            // Custom Installed Add-ons (if user pasted custom manifest URLs)
+            if !customAddons.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("CUSTOM ADD-ONS (\(customAddons.count))")
+                        .font(.system(size: 10, weight: .bold))
+                        .tracking(1.4)
+                        .foregroundColor(.white.opacity(0.42))
+
+                    ForEach(customAddons) { addon in
+                        HStack(spacing: 12) {
+                            Circle()
+                                .fill(addon.isEnabled ? SoftTone.sage.color : Color.white.opacity(0.16))
+                                .frame(width: 7, height: 7)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 8) {
+                                    Text(addon.name)
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundColor(.white)
+                                    if let h = addonManager.addonHealth[addon.id] {
+                                        healthBadge(h)
+                                    }
+                                }
+                                Text(addon.manifestUrl)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundColor(.white.opacity(0.35))
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Toggle("", isOn: Binding(
+                                get: { addon.isEnabled },
+                                set: { _ in addonManager.toggleAddon(id: addon.id) }
+                            ))
+                            .toggleStyle(.switch)
+                            .labelsHidden()
+                            .scaleEffect(0.8)
+
+                            Button(action: { addonManager.removeAddon(id: addon.id) }) {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                    .foregroundColor(.white.opacity(0.5))
+                                    .frame(width: 24, height: 24)
+                                    .background(Color.white.opacity(0.06))
+                                    .clipShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(Color.white.opacity(0.04))
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                }
+            }
+
+            // Collapsible Custom Manifest URL / Batch Paste
+            VStack(alignment: .leading, spacing: 10) {
+                Button(action: {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showCustomManifestInput.toggle()
+                    }
+                }) {
+                    HStack(spacing: 8) {
+                        Image(systemName: showCustomManifestInput ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(.white.opacity(0.5))
+                        Text("Add Custom Manifest URL or JSON Bundle")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(.white.opacity(0.7))
+                        Spacer()
+                    }
+                }
+                .buttonStyle(.plain)
+
+                if showCustomManifestInput {
+                    VStack(alignment: .leading, spacing: 10) {
+                        TextEditor(text: $batchAddonInput)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundColor(.white)
+                            .frame(height: 68)
+                            .padding(8)
+                            .background(Color.black.opacity(0.35))
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.white.opacity(0.12), lineWidth: 0.8))
+
+                        HStack(spacing: 10) {
+                            Button(action: runBatchAddonInstall) {
+                                HStack(spacing: 6) {
+                                    if addonManager.isInstalling { ProgressView().controlSize(.mini).tint(.black) }
+                                    Text(addonManager.isInstalling ? "Installing…" : "Install URL(s)")
+                                }
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundColor(.black)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
+                                .background(batchAddonInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Color.white.opacity(0.25) : Color.white)
+                                .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(addonManager.isInstalling || batchAddonInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                            Button("Paste Clipboard") {
+                                if let clip = NSPasteboard.general.string(forType: .string) {
+                                    batchAddonInput = clip
+                                }
+                            }
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(.white.opacity(0.7))
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            .padding(16)
+            .background(Color.white.opacity(0.025))
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.white.opacity(0.07), lineWidth: 1))
+        }
+    }
+
+    private func installSingleTemplate(_ template: CommunityAddonTemplate) {
+        installingTemplateID = template.id
+        addonStatusMessage = nil
+        Task {
+            var targetURL = template.manifestUrl
+            let cleanDebrid = isDebridMode ? debridApiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            if !cleanDebrid.isEmpty && template.isDebridConfigurable && template.id == "torrentio" {
+                targetURL = "https://torrentio.strem.fun/realdebrid=\(cleanDebrid)|sort=qualitysize/manifest.json"
+            }
+            do {
+                _ = try await addonManager.installAddon(rawUrl: targetURL)
+                addonStatusIsError = false
+                addonStatusMessage = "Installed \(template.name)."
+            } catch {
+                addonStatusIsError = true
+                addonStatusMessage = "Could not install \(template.name): \(error.localizedDescription)"
+            }
+            installingTemplateID = nil
+        }
+    }
+
+    // MARK: - Editorial Helper Views
+    private func stepIndicator(num: Int, title: String) -> some View {
+        Button(action: {
+            if num <= step {
+                withAnimation(.easeInOut(duration: 0.2)) { step = num }
+            }
+        }) {
+            HStack(spacing: 6) {
+                Text("0\(num)")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundColor(step == num ? .white : .white.opacity(0.35))
+                Text(title)
+                    .font(.system(size: 12, weight: step == num ? .semibold : .regular))
+                    .foregroundColor(step >= num ? .white : .white.opacity(0.38))
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func editorialPill(_ title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11.5, weight: isSelected ? .bold : .medium))
+                .foregroundColor(isSelected ? .black : .white.opacity(0.7))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(isSelected ? Color.white : Color.white.opacity(0.06))
+                .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func editorialEngineCard(title: String, subtitle: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(title)
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundColor(.white)
+                    Spacer()
+                    Circle()
+                        .fill(isSelected ? Color.white : Color.clear)
+                        .frame(width: 8, height: 8)
+                        .overlay(Circle().stroke(Color.white.opacity(0.35), lineWidth: 1))
+                }
+                Text(subtitle)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.white.opacity(0.5))
+                    .multilineTextAlignment(.leading)
+            }
+            .padding(18)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(isSelected ? Color.white.opacity(0.09) : Color.white.opacity(0.03))
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .stroke(preferredQuality == tag ? SoftTone.mist.color : Color.clear, lineWidth: 1.5)
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(isSelected ? Color.white.opacity(0.45) : Color.white.opacity(0.08), lineWidth: 1)
             )
         }
-        .buttonStyle(PlainButtonStyle())
+        .buttonStyle(.plain)
     }
 
-    private func languageOption(name: String, code: String) -> some View {
-        Button(action: { preferredLanguage = code }) {
-            Text(name)
-                .font(.custom("Helvetica", size: 12).weight(.medium))
-                .foregroundColor(preferredLanguage == code ? .white : .white.opacity(0.7))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(preferredLanguage == code ? SoftTone.mist.color.opacity(0.18) : Color.white.opacity(0.05))
-                .cornerRadius(8)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .stroke(preferredLanguage == code ? SoftTone.mist.color : Color.clear, lineWidth: 1.2)
-                )
+    @ViewBuilder
+    private func healthBadge(_ health: AddonHealthStatus) -> some View {
+        switch health {
+        case .checking:
+            ProgressView().controlSize(.mini).scaleEffect(0.6)
+        case .online(let ms):
+            Text("\(ms)ms")
+                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                .foregroundColor(SoftTone.sage.color)
+        case .offline(let reason):
+            Text(reason)
+                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                .foregroundColor(SoftTone.rose.color)
         }
-        .buttonStyle(PlainButtonStyle())
     }
 
-    private func addonBadge(name: String, icon: String) -> some View {
-        HStack(spacing: 5) {
-            Image(systemName: icon)
-                .font(.system(size: 10))
-                .foregroundColor(.white.opacity(0.7))
-            Text(name)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundColor(.white.opacity(0.85))
+    // MARK: - Actions & Esc Key Handling
+    private func installEscMonitor() {
+        #if os(macOS)
+        removeEscMonitor()
+        escMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            if event.keyCode == 53, let dismiss = onDismiss, accountManager.activeAccount != nil {
+                dismiss()
+                return nil
+            }
+            return event
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(Color.white.opacity(0.06))
-        .clipShape(Capsule())
+        #endif
+    }
+
+    private func removeEscMonitor() {
+        #if os(macOS)
+        if let m = escMonitor {
+            NSEvent.removeMonitor(m)
+            escMonitor = nil
+        }
+        #endif
+    }
+
+    private func runBatchAddonInstall() {
+        let raw = batchAddonInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return }
+        addonStatusMessage = nil
+        Task {
+            let result = await addonManager.importAddonsBundle(rawInput: raw)
+            if !result.installed.isEmpty {
+                batchAddonInput = ""
+                addonStatusIsError = !result.failed.isEmpty
+                addonStatusMessage = "Installed \(result.installed.count) add-on(s)."
+            } else if let firstFail = result.failed.first {
+                addonStatusIsError = true
+                addonStatusMessage = firstFail.reason
+            }
+        }
     }
 
     private func verifyAndApplyDebridKey() {
         let clean = debridApiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
-
         isVerifyingDebrid = true
         debridStatusMessage = nil
 
         Task {
             Config.realDebridApiKey = clean
-            let service = RealDebridService()
             do {
-                let user = try await service.fetchUser()
+                let user = try await RealDebridService().fetchUser()
                 isVerifyingDebrid = false
                 debridStatusMessage = "✓ Connected as \(user.username) (\(user.type.capitalized))"
-                await addonManager.updateDebridForInstalledAddons(debridKey: clean)
-                hasInstalledCommunityPack = true
+                if !addonManager.installedAddons.isEmpty {
+                    await addonManager.updateDebridForInstalledAddons(debridKey: clean)
+                }
             } catch {
                 isVerifyingDebrid = false
-                let desc = error.localizedDescription
-                let nsError = error as NSError
-                // Detect TLS / DPI ISP interception (common with local ISPs blocking api.real-debrid.com)
-                if desc.localizedCaseInsensitiveContains("TLS") || desc.localizedCaseInsensitiveContains("secure connection") || nsError.code == NSURLErrorSecureConnectionFailed {
-                    debridStatusMessage = "⚠️ ISP Block Detected: Your internet provider is blocking direct access to api.real-debrid.com. Please connect to a VPN or Cloudflare WARP. (Your token was saved to streaming add-ons anyway!)"
-                    await addonManager.updateDebridForInstalledAddons(debridKey: clean)
-                    hasInstalledCommunityPack = true
-                } else {
-                    debridStatusMessage = "Connection failed: \(desc)"
-                }
+                debridStatusMessage = "Could not verify: \(error.localizedDescription)"
             }
-        }
-    }
-
-    private func stepCircle(num: Int, title: String) -> some View {
-        HStack(spacing: 6) {
-            ZStack {
-                Circle()
-                    .fill(step >= num ? SoftTone.mist.color : Color.white.opacity(0.1))
-                    .frame(width: 22, height: 22)
-                Text("\(num)")
-                    .font(.caption2.bold())
-                    .foregroundColor(.white)
-            }
-            Text(title)
-                .font(.caption)
-                .foregroundColor(step >= num ? .white : .white.opacity(0.5))
         }
     }
 
     private func finalizeAccountCreation() {
-        // Auto-install community pack if not yet installed
         let cleanDebrid = isDebridMode ? debridApiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines) : ""
-        if addonManager.installedAddons.isEmpty {
-            Task {
-                await addonManager.installCommunityStreamingPack(debridKey: cleanDebrid)
-            }
-        }
-
-        // Save Auto-Play defaults to persistent Config
-        Config.autoPlayPreferredQuality = autoPlayQuality
+        Config.autoPlayPreferredQuality = preferredQuality
         Config.autoPlayPreferHDR = autoPlayPreferHDR
         Config.autoPlayPreferDolbyVision = autoPlayPreferDolbyVision
         Config.autoPlayPreferSurround = autoPlayPreferSurround
-        Config.autoPlayMaxGbSize = autoPlayMaxSize
         Config.autoPlayCachedOnly = autoPlayCachedOnly
 
         let mode = (!cleanDebrid.isEmpty && isDebridMode) ? "debrid" : "classic"
 
         _ = accountManager.createAccount(
-            username: profileName.isEmpty ? "Somnius User" : profileName,
+            username: effectiveProfileName,
             avatarIcon: selectedIcon,
             avatarColor: selectedColor,
             setupMode: mode,
@@ -1193,24 +1313,162 @@ struct AccountSetupView: View {
             preferredLanguage: preferredLanguage,
             isGuest: false
         )
+        let lbInput = letterboxdUsernameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task {
+            if !lbInput.isEmpty && letterboxdEngine.profile?.username?.lowercased() != LetterboxdImportEngine.extractUsername(from: lbInput).lowercased() {
+                await letterboxdEngine.syncUsername(lbInput, silent: true)
+            } else {
+                await LivingCatalogEngine.shared.refreshLivingCatalogs(force: true)
+            }
+        }
         onComplete()
     }
 
     private func resetForm() {
         step = 1
-        profileName = ""
-        selectedIcon = "person.fill"
+        let macFirst = NSFullUserName().split(separator: " ").first.map(String.init) ?? ""
+        profileName = macFirst
+        selectedIcon = "moon.stars.fill"
         selectedColor = "purple"
         preferredQuality = "4k"
         preferredLanguage = "en"
         isDebridMode = false
-        debridApiKeyInput = "" // Isolated per profile!
+        debridApiKeyInput = ""
         debridStatusMessage = nil
-        autoPlayQuality = "1080p"
-        autoPlayPreferHDR = true
-        autoPlayPreferDolbyVision = true
-        autoPlayPreferSurround = true
-        autoPlayMaxSize = 8.0
-        autoPlayCachedOnly = true
+        batchAddonInput = ""
+        addonStatusMessage = nil
+    }
+}
+
+// MARK: - Editorial Glass Monolith Profile Card
+private struct SomniusProfileCard: View {
+    let account: UserAccount
+    let isActive: Bool
+    let isManaging: Bool
+    let canDelete: Bool
+    var onSelect: () -> Void
+    var onDelete: () -> Void
+    @State private var isHovered: Bool = false
+
+    private var subtleTint: Color {
+        AccountManager.colorForName(account.avatarColor)
+    }
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Button(action: {
+                if !isManaging { onSelect() }
+            }) {
+                VStack(spacing: 16) {
+                    ZStack {
+                        Circle()
+                            .fill(subtleTint.opacity(isHovered || isActive ? 0.22 : 0.10))
+                            .frame(width: 68, height: 68)
+                        Circle()
+                            .stroke(
+                                isHovered || isActive ? Color.white.opacity(0.45) : Color.white.opacity(0.14),
+                                lineWidth: 1
+                            )
+                            .frame(width: 68, height: 68)
+                        Image(systemName: account.avatarIcon)
+                            .font(.system(size: 26, weight: .medium))
+                            .foregroundColor(.white.opacity(isHovered || isActive ? 0.98 : 0.78))
+                    }
+
+                    VStack(spacing: 4) {
+                        Text(account.username)
+                            .font(.custom("Baskerville-Bold", size: 17))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+
+                        HStack(spacing: 5) {
+                            if isActive {
+                                Circle()
+                                    .fill(SoftTone.sage.color)
+                                    .frame(width: 5, height: 5)
+                            }
+                            Text(isActive ? "Active" : (account.setupMode == "debrid" ? "Cloud" : "Classic"))
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundColor(isActive ? SoftTone.sage.color : .white.opacity(0.45))
+                        }
+                    }
+                }
+                .frame(width: 152, height: 186)
+                .background(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .fill(Color.white.opacity(isHovered ? 0.08 : (isActive ? 0.06 : 0.035)))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .stroke(
+                            isHovered ? Color.white.opacity(0.42) : (isActive ? Color.white.opacity(0.24) : Color.white.opacity(0.09)),
+                            lineWidth: 1
+                        )
+                )
+                .shadow(color: isHovered ? subtleTint.opacity(0.22) : Color.black.opacity(0.35), radius: isHovered ? 20 : 12, x: 0, y: 8)
+                .offset(y: isHovered ? -4 : 0)
+            }
+            .buttonStyle(.plain)
+
+            if isManaging && canDelete {
+                Button(action: onDelete) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 24, height: 24)
+                        .background(Color(red: 0.85, green: 0.22, blue: 0.26))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .padding(10)
+            }
+        }
+        .animation(.spring(response: 0.26, dampingFraction: 0.8), value: isHovered)
+        .onHover { hovering in isHovered = hovering }
+    }
+}
+
+private struct NewProfileGlassCard: View {
+    var action: () -> Void
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 16) {
+                ZStack {
+                    Circle()
+                        .fill(Color.white.opacity(isHovered ? 0.12 : 0.05))
+                        .frame(width: 68, height: 68)
+                    Circle()
+                        .stroke(Color.white.opacity(isHovered ? 0.35 : 0.12), lineWidth: 1)
+                        .frame(width: 68, height: 68)
+                    Image(systemName: "plus")
+                        .font(.system(size: 22, weight: .light))
+                        .foregroundColor(.white.opacity(isHovered ? 0.95 : 0.6))
+                }
+
+                VStack(spacing: 4) {
+                    Text("New Profile")
+                        .font(.custom("Baskerville", size: 16))
+                        .foregroundColor(.white.opacity(isHovered ? 0.95 : 0.72))
+                    Text("Add Member")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(.white.opacity(0.38))
+                }
+            }
+            .frame(width: 152, height: 186)
+            .background(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .fill(Color.white.opacity(isHovered ? 0.06 : 0.025))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .stroke(Color.white.opacity(isHovered ? 0.28 : 0.08), lineWidth: 1)
+            )
+            .offset(y: isHovered ? -4 : 0)
+        }
+        .buttonStyle(.plain)
+        .animation(.spring(response: 0.26, dampingFraction: 0.8), value: isHovered)
+        .onHover { hovering in isHovered = hovering }
     }
 }

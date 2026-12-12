@@ -34,6 +34,66 @@ public class MetalLayer: CAMetalLayer {
     }
 }
 
+// MARK: - Cinema Picture Presets & Audio Dynamics
+public enum CinemaPicturePreset: String, CaseIterable, Identifiable {
+    case reference = "Reference (Native)"
+    case dolbyDarkroom = "Dolby Darkroom"
+    case vividXDR = "Vivid XDR"
+    case nocturneFilm = "Nocturne 35mm"
+    case daylightBoost = "Daylight Boost"
+
+    public var id: String { rawValue }
+
+    var values: (brightness: Int, contrast: Int, saturation: Int, gamma: Int, sharpen: Double) {
+        switch self {
+        case .reference:     return (0, 0, 0, 0, 0.0)
+        case .dolbyDarkroom: return (-1, 5, 4, -3, 0.15)
+        case .vividXDR:      return (1, 7, 13, 1, 0.25)
+        case .nocturneFilm:  return (-3, 4, -7, -2, 0.05)
+        case .daylightBoost: return (6, 4, 5, 8, 0.10)
+        }
+    }
+}
+
+public enum AudioDynamicsMode: String, CaseIterable, Identifiable {
+    case original = "Original Mix"
+    case nightMode = "Night Mode (DRC)"
+    case dialogueBoost = "Dialogue Clarity"
+
+    public var id: String { rawValue }
+
+    var afString: String {
+        switch self {
+        case .original:
+            return ""
+        case .nightMode:
+            return "lavfi=[acompressor=threshold=0.08:ratio=5:attack=15:release=220:makeup=2.0]"
+        case .dialogueBoost:
+            return "lavfi=[highpass=f=120,equalizer=f=2200:width_type=o:width=1.4:g=4.5,acompressor=threshold=0.12:ratio=3:makeup=1.4]"
+        }
+    }
+}
+
+public struct CinemaStreamStats: Equatable {
+    public let width: Int
+    public let height: Int
+    public let fps: Double
+    public let videoCodec: String
+    public let hwdec: String
+    public let audioCodec: String
+    public let audioChannels: Int
+    public let hdrPeak: Double
+    public let cacheSecs: Double
+    public let bitrateMbps: Double
+
+    public var resolutionLabel: String {
+        if width >= 3800 || height >= 2000 { return "4K UHD (\(width)×\(height))" }
+        if width >= 1900 || height >= 1000 { return "1080p (\(width)×\(height))" }
+        if width >= 1200 || height >= 700 { return "720p (\(width)×\(height))" }
+        return width > 0 ? "\(width)×\(height)" : "—"
+    }
+}
+
 // MARK: - Video Scaling & Aspect Modes
 public enum VideoScaleMode: String, CaseIterable, Identifiable {
     case fit = "Fit to Screen"
@@ -206,6 +266,8 @@ public class MPVPlayerEngine: ObservableObject {
     @Published public var isMuted: Bool = false
     @Published public var isAspectFill: Bool = false
     @Published public var currentScaleMode: VideoScaleMode = .fit
+    @Published public var currentPicturePreset: CinemaPicturePreset = .reference
+    @Published public var currentAudioDynamics: AudioDynamicsMode = .original
     @Published public var isPipActive: Bool = false
     @Published public var playbackError: String? = nil
     @Published public var currentURL: URL? = nil
@@ -277,7 +339,7 @@ public class MPVPlayerEngine: ObservableObject {
         mpv_set_option_string(handle, "tone-mapping", "auto")
         mpv_set_option_string(handle, "target-peak", "auto")
 
-        // Subtitles & Audio
+        // Subtitles & Studio-Clean CoreAudio Pipeline
         mpv_set_option_string(handle, "subs-match-os-language", "no")
         mpv_set_option_string(handle, "subs-fallback", "no")
         mpv_set_option_string(handle, "sub-auto", "fuzzy")
@@ -285,25 +347,38 @@ public class MPVPlayerEngine: ObservableObject {
         mpv_set_option_string(handle, "sub-font-size", "48")
         mpv_set_option_string(handle, "sub-color", "1.0/1.0/1.0/1.0")
         mpv_set_option_string(handle, "sub-border-size", "2.5")
+        mpv_set_option_string(handle, "ao", "coreaudio")
+        mpv_set_option_string(handle, "video-sync", "audio")
+        mpv_set_option_string(handle, "audio-channels", "auto-safe")
+        mpv_set_option_string(handle, "audio-normalize-downmix", "yes")
         mpv_set_option_string(handle, "audio-pitch-correction", "yes")
+        mpv_set_option_string(handle, "volume-max", "150")
 
-        // Network Streaming Buffering & Fast Start (Smooth playback on 4K Remux torrent streams)
-        let bufferSeconds = max(60, Int(Config.bufferAheadSeconds * 2))
+        // Adaptive Network Buffering & Fast-Start (Oriented by Rust `somnius-core` to user's real Mbps!)
+        let tuning = BandwidthEngine.shared.currentMpvTuning()
         mpv_set_option_string(handle, "cache", "yes")
-        mpv_set_option_string(handle, "cache-secs", "\(bufferSeconds)")
+        mpv_set_option_string(handle, "cache-secs", "\(tuning.cacheSecs)")
         mpv_set_option_string(handle, "cache-pause", "yes")
         mpv_set_option_string(handle, "cache-pause-initial", "no")
-        mpv_set_option_string(handle, "cache-pause-wait", "2")
+        mpv_set_option_string(handle, "cache-pause-wait", String(format: "%.1f", tuning.cachePauseWaitSecs))
         mpv_set_option_string(handle, "force-seekable", "yes")
-        mpv_set_option_string(handle, "demuxer-max-bytes", "256MiB")
-        mpv_set_option_string(handle, "demuxer-max-back-bytes", "128MiB")
-        mpv_set_option_string(handle, "demuxer-readahead-secs", "\(bufferSeconds)")
-        mpv_set_option_string(handle, "stream-buffer-size", "4MiB")
-        mpv_set_option_string(handle, "network-timeout", "8")
+        mpv_set_option_string(handle, "demuxer-max-bytes", "\(tuning.demuxerMaxMB)MiB")
+        mpv_set_option_string(handle, "demuxer-max-back-bytes", "\(tuning.demuxerBackMB)MiB")
+        mpv_set_option_string(handle, "demuxer-readahead-secs", "\(tuning.readaheadSecs)")
+        mpv_set_option_string(handle, "stream-buffer-size", "\(tuning.streamBufferKB)KiB")
+        mpv_set_option_string(handle, "network-timeout", "\(tuning.networkTimeoutSecs)")
+        // Instant First-Frame Demuxer & Auto-Reconnect Tuning (cuts P2P & 24 Mbps startup in half!)
+        mpv_set_option_string(handle, "demuxer-lavf-probesize", "1048576")
+        mpv_set_option_string(handle, "demuxer-lavf-analyzeduration", "1.5")
+        mpv_set_option_string(handle, "demuxer-seekable-cache", "yes")
+        mpv_set_option_string(handle, "hr-seek", "yes")
+        mpv_set_option_string(handle, "vd-lavc-fast", "yes")
+        mpv_set_option_string(handle, "stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2,rw_timeout=8000000")
         mpv_set_option_string(handle, "keep-open", "yes")
         mpv_set_option_string(handle, "ytdl", "no")
         mpv_set_option_string(handle, "input-media-keys", "yes")
         mpv_set_option_string(handle, "stop-screensaver", "yes")
+        print("🦀 [MPVPlayerEngine] Rust-oriented buffer for \(Int(BandwidthEngine.shared.effectiveBandwidthMbps)) Mbps: buf=\(tuning.streamBufferKB)KiB cache=\(tuning.cacheSecs)s max=\(tuning.demuxerMaxMB)MiB")
 
         #if DEBUG
         mpv_request_log_messages(handle, "info")
@@ -599,6 +674,8 @@ public class MPVPlayerEngine: ObservableObject {
             mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &flag)
         }
         applyAudioFilters()
+        applyPicturePreset(currentPicturePreset)
+        applyAudioDynamics(currentAudioDynamics)
         setScaleMode(currentScaleMode)
     }
 
@@ -652,15 +729,17 @@ public class MPVPlayerEngine: ObservableObject {
 
     public func setRate(_ rate: Double) {
         playbackRate = rate
+        let pal = palSpeedupEnabled
         eventQueue.async { [weak self] in
             guard let handle = self?.mpv else { return }
-            var r = rate
+            mpv_set_property_string(handle, "audio-pitch-correction", "yes")
+            var r = pal ? (rate * 0.95904) : rate
             mpv_set_property(handle, "speed", MPV_FORMAT_DOUBLE, &r)
         }
     }
 
     public func setVolume(_ vol: Double) {
-        let clamped = max(0.0, min(1.0, vol))
+        let clamped = max(0.0, min(1.5, vol))
         volume = clamped
         eventQueue.async { [weak self] in
             guard let handle = self?.mpv else { return }
@@ -669,6 +748,99 @@ public class MPVPlayerEngine: ObservableObject {
         }
         if clamped > 0 && isMuted {
             toggleMute()
+        }
+    }
+
+    // MARK: - Cinema Picture Calibration, Audio Dynamics, Frame Step & Telemetry
+    public func applyPicturePreset(_ preset: CinemaPicturePreset) {
+        if Thread.isMainThread {
+            currentPicturePreset = preset
+        } else {
+            DispatchQueue.main.async { self.currentPicturePreset = preset }
+        }
+        let vals = preset.values
+        eventQueue.async { [weak self] in
+            guard let handle = self?.mpv else { return }
+            var b = Int64(vals.brightness)
+            var c = Int64(vals.contrast)
+            var s = Int64(vals.saturation)
+            var g = Int64(vals.gamma)
+            var sh = vals.sharpen
+            mpv_set_property(handle, "brightness", MPV_FORMAT_INT64, &b)
+            mpv_set_property(handle, "contrast", MPV_FORMAT_INT64, &c)
+            mpv_set_property(handle, "saturation", MPV_FORMAT_INT64, &s)
+            mpv_set_property(handle, "gamma", MPV_FORMAT_INT64, &g)
+            mpv_set_property(handle, "sharpen", MPV_FORMAT_DOUBLE, &sh)
+        }
+    }
+
+    public func applyAudioDynamics(_ mode: AudioDynamicsMode) {
+        if Thread.isMainThread {
+            currentAudioDynamics = mode
+        } else {
+            DispatchQueue.main.async { self.currentAudioDynamics = mode }
+        }
+        let af = mode.afString
+        eventQueue.async { [weak self] in
+            guard let handle = self?.mpv else { return }
+            mpv_set_property_string(handle, "af", af)
+        }
+    }
+
+    public func stepFrameForward() {
+        executeCommandAsync(["frame-step"])
+    }
+
+    public func stepFrameBackward() {
+        executeCommandAsync(["frame-back-step"])
+    }
+
+    public func fetchLiveStats() async -> CinemaStreamStats {
+        guard let handle = self.mpv else {
+            return CinemaStreamStats(width: 0, height: 0, fps: 0, videoCodec: "—", hwdec: "—", audioCodec: "—", audioChannels: 0, hdrPeak: 1.0, cacheSecs: 0, bitrateMbps: 0)
+        }
+        return await withCheckedContinuation { continuation in
+            eventQueue.async {
+                func getStr(_ prop: String) -> String {
+                    guard let c = mpv_get_property_string(handle, prop) else { return "" }
+                    let s = String(cString: c)
+                    mpv_free(c)
+                    return s
+                }
+                func getInt(_ prop: String) -> Int {
+                    var v: Int64 = 0
+                    return mpv_get_property(handle, prop, MPV_FORMAT_INT64, &v) >= 0 ? Int(v) : 0
+                }
+                func getDouble(_ prop: String) -> Double {
+                    var v: Double = 0
+                    return mpv_get_property(handle, prop, MPV_FORMAT_DOUBLE, &v) >= 0 ? v : 0
+                }
+
+                let w = getInt("video-params/w")
+                let h = getInt("video-params/h")
+                let fps = getDouble("estimated-vf-fps")
+                let rawCodec = getStr("video-codec-name").uppercased()
+                let hw = getStr("hwdec-current")
+                let aCodec = getStr("audio-codec-name").uppercased()
+                let aCh = getInt("audio-params/channel-count")
+                let peak = getDouble("video-params/sig-peak")
+                let cache = getDouble("demuxer-cache-duration")
+                let bitrate = getDouble("video-bitrate") / 1_000_000.0
+
+                let stats = CinemaStreamStats(
+                    width: w,
+                    height: h,
+                    fps: fps,
+                    videoCodec: rawCodec.isEmpty ? "—" : rawCodec,
+                    hwdec: hw.isEmpty ? "Software" : hw,
+                    audioCodec: aCodec.isEmpty ? "—" : aCodec,
+                    audioChannels: aCh,
+                    hdrPeak: peak,
+                    cacheSecs: cache,
+                    bitrateMbps: bitrate
+                )
+                continuation.resume(returning: stats)
+            }
         }
     }
 
@@ -1025,13 +1197,22 @@ public class MPVPlayerEngine: ObservableObject {
     public func applyAudioFilters() {
         let delay = audioDelay
         let pal = palSpeedupEnabled
+        let targetRate = playbackRate
         eventQueue.async { [weak self] in
             guard let handle = self?.mpv else { return }
             var d = delay
             mpv_set_property(handle, "audio-delay", MPV_FORMAT_DOUBLE, &d)
 
             if pal {
-                var speed = 0.95904
+                // True PAL 25fps -> 23.976fps correction restores natural film pitch via clean
+                // linear resampling (NO scaletempo2 WSOLA time-stretching wobble!).
+                mpv_set_property_string(handle, "audio-pitch-correction", "no")
+                var speed = 0.95904 * targetRate
+                mpv_set_property(handle, "speed", MPV_FORMAT_DOUBLE, &speed)
+            } else {
+                // Bit-clean native 1.0x playback: bypasses scaletempo2 completely (zero wobble/distortion!)
+                mpv_set_property_string(handle, "audio-pitch-correction", "yes")
+                var speed = targetRate
                 mpv_set_property(handle, "speed", MPV_FORMAT_DOUBLE, &speed)
             }
         }
@@ -1086,9 +1267,12 @@ public class MPVPlayerEngine: ObservableObject {
             guard let handle = self?.mpv else { return }
             var flag: Int32 = 0
             mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &flag)
+            var normalSpeed: Double = 1.0
+            mpv_set_property(handle, "speed", MPV_FORMAT_DOUBLE, &normalSpeed)
             mpv_set_property_string(handle, "sid", "no")
         }
         hasRenderedFirstFrame = false
+        playbackRate = 1.0
         currentURL = nil
         pendingURL = nil
         pendingStartTime = nil

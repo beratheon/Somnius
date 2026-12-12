@@ -4,10 +4,12 @@ struct ContentDiscoveryView: View {
     @ObservedObject var viewModel: ContentViewModel
     @StateObject private var watchlistManager = WatchlistManager.shared
     @ObservedObject private var liveCatalogService = LiveCatalogService.shared
+    @ObservedObject private var livingCatalogEngine = LivingCatalogEngine.shared
     var filterCategory: String = "All"
     var onMediaSelected: (MediaItem) -> Void
     var onOpenProfile: () -> Void
     var onOpenWatchlist: (() -> Void)? = nil
+    var onPlayMedia: ((MediaItem) -> Void)? = nil
     var onPlayContinueWatching: ((WatchHistoryItem) -> Void)? = nil
 
     @State private var selectedCatalogCategory: String = "All"
@@ -15,6 +17,7 @@ struct ContentDiscoveryView: View {
 
     private let categories = [
         "All",
+        "For You · Live",
         "Movies",
         "TV Shows",
         "Letterboxd & Curated",
@@ -142,9 +145,14 @@ struct ContentDiscoveryView: View {
                     // 2. Main Catalog Sections Mode
                     let heroItems = !viewModel.featuredHeroItems.isEmpty ? viewModel.featuredHeroItems : Array(viewModel.trendingMovies.prefix(6))
                     if !heroItems.isEmpty {
-                        HeroView(items: heroItems, onDetailsTap: { selectedMedia in
-                            onMediaSelected(selectedMedia)
-                        })
+                        HeroView(
+                            items: heroItems,
+                            onPlayTap: onPlayMedia,
+                            onDetailsTap: { selectedMedia in
+                                onMediaSelected(selectedMedia)
+                            }
+                        )
+                        .padding(.top, 14)
                     }
 
                     // Quiet sync indicator
@@ -274,7 +282,15 @@ struct ContentDiscoveryView: View {
                             ForEach(filteredCatalogs) { catalog in
                                 ContentSection(
                                     title: catalogDisplayName(catalog),
+                                    subtitle: catalog.subtitle,
+                                    eyebrowBadge: catalogEyebrow(catalog),
+                                    accentColor: catalogAccentColor(catalog),
+                                    isLiveAuto: catalog.isAutoPersonalized,
+                                    isRefreshingAuto: livingCatalogEngine.isRefreshing,
                                     items: catalog.items,
+                                    onShuffleAuto: catalog.isAutoPersonalized ? {
+                                        Task { await livingCatalogEngine.shuffleAndRefresh() }
+                                    } : nil,
                                     onSeeAll: {
                                         withAnimation(.easeInOut(duration: 0.25)) {
                                             expandedCatalog = (title: catalogDisplayName(catalog), items: catalog.items)
@@ -397,14 +413,16 @@ struct ContentDiscoveryView: View {
         switch filter {
         case "All":
             return true
+        case "For You · Live":
+            return catalog.isAutoPersonalized || catalog.category == "For You · Live"
         case "Movies":
             return catalog.type == "movie"
         case "TV Shows":
             return catalog.type == "series"
         case "Letterboxd & Curated":
-            return catalog.category.contains("Letterboxd") || catalog.category.contains("Acclaimed") || catalog.category.contains("Studios") || catalog.id.contains("letterboxd") || catalog.category.contains("World Cinema")
+            return catalog.category.contains("Letterboxd") || catalog.category.contains("Acclaimed") || catalog.category.contains("Studios") || catalog.id.contains("letterboxd") || catalog.category.contains("World Cinema") || (catalog.sourceBadge ?? "").contains("LETTERBOXD")
         case "Gemini AI & Custom":
-            return catalog.category.contains("Gemini") || catalog.category.contains("Custom") || catalog.category.contains("Mix") || catalog.id.hasPrefix("gemini.") || catalog.id.hasPrefix("custom.") || catalog.id.hasPrefix("mixer.")
+            return catalog.isUserCustom || catalog.category.contains("Gemini") || catalog.category.contains("Custom") || catalog.category.contains("Mix") || catalog.id.hasPrefix("gemini.") || catalog.id.hasPrefix("mixer.")
         case "Trending & Latest", "Top Rated & IMDb", "Networks & Studios", "Curated & Cult", "Cinema Decades":
             return catalog.category == filter
         default:
@@ -415,12 +433,54 @@ struct ContentDiscoveryView: View {
     private func catalogDisplayName(_ catalog: LiveCatalog) -> String {
         return catalog.name
     }
+
+    private func catalogEyebrow(_ catalog: LiveCatalog) -> String? {
+        if let badge = catalog.sourceBadge, !badge.isEmpty { return badge }
+        if catalog.isAutoPersonalized { return "SOMNIUS DNA" }
+        if catalog.isUserCustom { return "MY CATALOG" }
+        switch catalog.category {
+        case "Networks & Studios": return "STUDIO VAULT"
+        case "Top Rated & IMDb": return "CANON"
+        case "Curated & Cult": return "CURATED"
+        case "Cinema Decades": return "ERA ARCHIVE"
+        default: return nil
+        }
+    }
+
+    private func catalogAccentColor(_ catalog: LiveCatalog) -> Color {
+        if let hex = catalog.accentHex?.uppercased() {
+            switch hex {
+            case "#9EC2A8": return SoftTone.sage.color
+            case "#DEC7A4": return SoftTone.sand.color
+            case "#C5B4D4": return SoftTone.lavender.color
+            case "#A8C3D6": return SoftTone.mist.color
+            case "#D9A7AE": return SoftTone.rose.color
+            default: break
+            }
+        }
+        if catalog.isAutoPersonalized { return SoftTone.sage.color }
+        if catalog.isUserCustom { return SoftTone.lavender.color }
+        switch catalog.category {
+        case "Trending & Latest": return SoftTone.mist.color
+        case "Top Rated & IMDb": return SoftTone.sand.color
+        case "Networks & Studios": return SoftTone.lavender.color
+        case "Curated & Cult": return SoftTone.rose.color
+        case "Cinema Decades": return SoftTone.sand.color
+        default: return SoftTone.mist.color
+        }
+    }
 }
 
-// MARK: - Content Section Row
+// MARK: - Content Section Row (Vivid Editorial Cinema Shelf)
 struct ContentSection: View {
     let title: String
+    var subtitle: String? = nil
+    var eyebrowBadge: String? = nil
+    var accentColor: Color = SoftTone.mist.color
+    var isLiveAuto: Bool = false
+    var isRefreshingAuto: Bool = false
     let items: [MediaItem]
+    var onShuffleAuto: (() -> Void)? = nil
     var onSeeAll: (() -> Void)? = nil
     var onSelect: (MediaItem) -> Void
 
@@ -428,22 +488,83 @@ struct ContentSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 12) {
-                Button(action: {
-                    onSeeAll?()
-                }) {
-                    HStack(spacing: 8) {
-                        Text(title)
-                            .font(.title3.weight(.bold))
-                            .foregroundColor(.white)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundColor(.white.opacity(0.45))
+            HStack(alignment: .bottom, spacing: 12) {
+                HStack(alignment: .center, spacing: 12) {
+                    // Subtle vertical vivid accent bar
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [accentColor, accentColor.opacity(0.25)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .frame(width: isLiveAuto ? 3.5 : 2.5, height: subtitle != nil ? 38 : 24)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        if let badge = eyebrowBadge {
+                            HStack(spacing: 6) {
+                                if isLiveAuto {
+                                    Circle()
+                                        .fill(accentColor)
+                                        .frame(width: 5.5, height: 5.5)
+                                        .shadow(color: accentColor.opacity(0.8), radius: 4)
+                                }
+                                Text(badge)
+                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                    .tracking(1.3)
+                                    .foregroundColor(accentColor.opacity(0.95))
+                            }
+                        }
+
+                        Button(action: {
+                            onSeeAll?()
+                        }) {
+                            HStack(spacing: 8) {
+                                Text(title)
+                                    .font(isLiveAuto ? .custom("Baskerville-Bold", size: 22) : .title3.weight(.bold))
+                                    .foregroundColor(.white)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundColor(.white.opacity(0.45))
+                            }
+                        }
+                        .buttonStyle(.plain)
+
+                        if let subtitle = subtitle, !subtitle.isEmpty {
+                            Text(subtitle)
+                                .font(.system(size: 11.5, weight: .regular))
+                                .foregroundColor(.white.opacity(0.52))
+                                .lineLimit(1)
+                        }
                     }
                 }
-                .buttonStyle(.plain)
 
                 Spacer()
+
+                if let onShuffle = onShuffleAuto {
+                    Button(action: onShuffle) {
+                        HStack(spacing: 5) {
+                            if isRefreshingAuto {
+                                ProgressView().controlSize(.mini).scaleEffect(0.75)
+                            } else {
+                                Image(systemName: "sparkles")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                            }
+                            Text("Refresh Mix")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .foregroundColor(accentColor)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5)
+                        .background(accentColor.opacity(0.13))
+                        .clipShape(Capsule())
+                        .overlay(Capsule().stroke(accentColor.opacity(0.3), lineWidth: 0.8))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isRefreshingAuto)
+                    .help("Generate a fresh personalized rotation online")
+                }
 
                 if let onSeeAll = onSeeAll {
                     Button(action: onSeeAll) {
@@ -533,53 +654,88 @@ struct MoviePosterCard: View {
     @State private var isHovered: Bool = false
     @State private var cardGlobalFrame: CGRect = .zero
     @ObservedObject private var watchlistManager = WatchlistManager.shared
+    @ObservedObject private var letterboxdEngine = LetterboxdImportEngine.shared
     @ObservedObject private var hoverCoordinator = PosterHoverCoordinator.shared
 
     var body: some View {
-        let isMovieWatched = (item.type == .movie && watchlistManager.isMovieWatched(id: item.id))
+        let lbEntry = (item.type == .movie) ? letterboxdEngine.letterboxdEntry(for: item) : nil
+        let isMovieWatched = (item.type == .movie && (watchlistManager.isMovieWatched(item) || lbEntry != nil))
         let isSeriesWatched = (item.type == .series && watchlistManager.watchedCount(showID: item.id) > 0)
         let isWatched = isMovieWatched || isSeriesWatched
-        let isWatchlisted = watchlistManager.isWatchlisted(id: item.id)
+        let isWatchlisted = watchlistManager.isWatchlisted(id: item.id) || (item.type == .movie && !isWatched && letterboxdEngine.isWatchlistedOnLetterboxd(item))
         let isEffectivelyHovered = isHovered || (hoverCoordinator.activeHoveredID == item.id)
 
         Button(action: {
             hoverCoordinator.triggerSelect(id: item.id, action: onSelect)
         }) {
-            ZStack(alignment: .topTrailing) {
-                CachedImage(url: item.posterUrl, fallbackURL: item.posterURL, maxPixel: 700)
+            ZStack(alignment: .bottomLeading) {
+                // Exact editorial 35mm film poster treatment:
+                // At rest: grayscale(0.45) + crisp contrast(1.10) + warm candlelight (#F2B34B) overlay glaze + 35mm fine grain (never muddy/dark!)
+                // On hover: grayscale melts smoothly to 0.0, image blooms 1.035 inside its frame with radiant specular highlight
+                UniversalPosterImage(item: item, maxPixel: 700)
                     .frame(width: posterWidth, height: posterHeight)
+                    .scaleEffect(isEffectivelyHovered ? 1.035 : 1.0)
                     .grayscale(isEffectivelyHovered ? 0.0 : 0.45)
-                    .contrast(isEffectivelyHovered ? 1.0 : 1.08)
-                    .saturation(isEffectivelyHovered ? 1.0 : 0.88)
-                    .brightness(isEffectivelyHovered ? 0.0 : -0.02)
+                    .contrast(isEffectivelyHovered ? 1.05 : 1.10)
+                    .saturation(isEffectivelyHovered ? 1.08 : 0.96)
+                    .brightness(isEffectivelyHovered ? 0.035 : 0.0)
 
-                // Sleek Monochromatic Rating Badge
-                if let rating = item.rating, rating > 0 {
-                    HStack(spacing: 3) {
-                        Image(systemName: "star.fill")
-                            .font(.system(size: 9))
-                            .foregroundColor(SoftTone.sand.color)
-                        Text(String(format: "%.1f", rating))
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundColor(.white)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color.black.opacity(isEffectivelyHovered ? 0.75 : 0.55))
-                    .clipShape(Capsule())
-                    .padding(10)
-                }
+                // Warm Candlelight (#F2B34B) overlay glaze — creates the warm silver-halide film tone instead of cold grey
+                CinematicFilmTone.candle
+                    .blendMode(.overlay)
+                    .opacity(isEffectivelyHovered ? 0.025 : 0.11)
+                    .allowsHitTesting(false)
 
-                // Bottom Leading Indicators: Pastel Green for Watched, Pastel Yellow for Watchlisted
+                // Ultra-fine 35mm celluloid film grain texture (blended seamlessly via overlay)
+                FilmGrainOverlay(opacity: isEffectivelyHovered ? 0.05 : 0.16)
+
+                // Radiant hover specular sheen across top-left glass edge
+                LinearGradient(
+                    colors: [
+                        CinematicFilmTone.bone.opacity(0.16),
+                        CinematicFilmTone.candle.opacity(0.05),
+                        Color.clear
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .center
+                )
+                .blendMode(.screen)
+                .opacity(isEffectivelyHovered ? 1.0 : 0.0)
+                .allowsHitTesting(false)
+
+                // Bottom Leading Indicators: Pastel Green for Watched + Letterboxd ★/♥ pill, Pastel Yellow for Watchlisted
                 HStack(spacing: 6) {
                     if isWatched {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundColor(Color(red: 0.45, green: 0.85, blue: 0.55))
-                            .padding(6)
-                            .background(Color.black.opacity(0.8))
-                            .clipShape(Circle())
-                            .overlay(Circle().stroke(Color(red: 0.45, green: 0.85, blue: 0.55).opacity(0.4), lineWidth: 0.8))
+                        if let entry = lbEntry, (entry.rating != nil || entry.isLiked) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 10.5, weight: .bold))
+                                    .foregroundColor(Color(red: 0.45, green: 0.85, blue: 0.55))
+                                if let r = entry.rating, r > 0 {
+                                    Text(String(format: r.truncatingRemainder(dividingBy: 1) == 0 ? "%.0f★" : "%.1f★", r))
+                                        .font(.system(size: 10, weight: .heavy, design: .rounded))
+                                        .foregroundColor(Color(red: 0.96, green: 0.84, blue: 0.44))
+                                }
+                                if entry.isLiked {
+                                    Image(systemName: "heart.fill")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundColor(Color(red: 1.0, green: 0.48, blue: 0.35))
+                                }
+                            }
+                            .padding(.horizontal, 7.5)
+                            .padding(.vertical, 4.5)
+                            .background(Color.black.opacity(0.82))
+                            .clipShape(Capsule())
+                            .overlay(Capsule().stroke(Color(red: 0.45, green: 0.85, blue: 0.55).opacity(0.45), lineWidth: 0.8))
+                        } else {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundColor(Color(red: 0.45, green: 0.85, blue: 0.55))
+                                .padding(6)
+                                .background(Color.black.opacity(0.8))
+                                .clipShape(Circle())
+                                .overlay(Circle().stroke(Color(red: 0.45, green: 0.85, blue: 0.55).opacity(0.4), lineWidth: 0.8))
+                        }
                     }
 
                     if isWatchlisted {
@@ -596,19 +752,22 @@ struct MoviePosterCard: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
             }
             .frame(width: posterWidth, height: posterHeight)
+            .compositingGroup()
             .contentShape(Rectangle())
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(isEffectivelyHovered ? Color.white.opacity(0.70) : Color.white.opacity(0.12), lineWidth: isEffectivelyHovered ? 1.5 : 1.0)
+                    .strokeBorder(
+                        isEffectivelyHovered ? CinematicFilmTone.bone.opacity(0.62) : CinematicFilmTone.rule,
+                        lineWidth: isEffectivelyHovered ? 1.35 : 0.9
+                    )
             )
-            .scaleEffect(isEffectivelyHovered ? 1.03 : 1.0)
             .offset(y: isEffectivelyHovered ? -4 : 0)
             .shadow(
-                color: isEffectivelyHovered ? Color.white.opacity(0.35) : Color.black.opacity(0.3),
-                radius: isEffectivelyHovered ? 14 : 6,
+                color: isEffectivelyHovered ? CinematicFilmTone.bone.opacity(0.28) : Color.black.opacity(0.35),
+                radius: isEffectivelyHovered ? 16 : 6,
                 x: 0,
-                y: isEffectivelyHovered ? 6 : 2
+                y: isEffectivelyHovered ? 7 : 2
             )
             .help(item.title)
         }
@@ -637,7 +796,7 @@ struct MoviePosterCard: View {
                     }
             }
         )
-        .animation(.easeOut(duration: 0.12), value: isEffectivelyHovered)
+        .animation(.easeOut(duration: 0.36), value: isEffectivelyHovered)
         .onHover { hovering in
             isHovered = hovering
             if hovering {
@@ -696,144 +855,172 @@ struct RealDebridUserBanner: View {
     }
 }
 
-// MARK: - Continue Watching Card (+25% Larger, Horizontal Art, Linear Run, Shining/Rising, Top-Right X Menu)
+// MARK: - Continue Watching Card (2-Click Fixed-Spot X Removal + Stacked Watchlist Button)
 struct ContinueWatchingCard: View {
     let item: WatchHistoryItem
     var onTap: () -> Void
     @State private var isHovered: Bool = false
-    @State private var showActionMenu: Bool = false
+    @State private var isRemoveArmed: Bool = false
     @ObservedObject private var watchlistManager = WatchlistManager.shared
 
     var body: some View {
-        Button(action: onTap) {
-            VStack(alignment: .leading, spacing: 8) {
-                ZStack(alignment: .bottomLeading) {
-                    CachedImage(url: item.mediaItem.backdropUrl ?? item.mediaItem.posterUrl, maxPixel: 640)
-                        .frame(width: 288, height: 162)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .grayscale(isHovered ? 0.0 : 0.35)
-                        .contrast(isHovered ? 1.0 : 1.06)
-                        .saturation(isHovered ? 1.05 : 0.90)
-                        .brightness(isHovered ? 0.0 : -0.02)
-                        .scaleEffect(isHovered ? 1.025 : 1.0)
-                        .animation(.easeInOut(duration: 0.25), value: isHovered)
-
-                    // Overlay Horizontal Logo Art if available
-                    if let logo = item.mediaItem.initialLogoURL {
-                        CachedImage(url: logo, maxPixel: 400, contentMode: .fit, transparentBackground: true)
-                            .frame(maxWidth: 160, maxHeight: 44, alignment: .bottomLeading)
-                            .shadow(color: .black.opacity(0.85), radius: 6, x: 0, y: 2)
-                            .padding(12)
-                            .padding(.bottom, 6)
-                    }
-
-                    // Top-Right X symbol with 2-choice menu
-                    VStack {
-                        HStack {
-                            Spacer()
-                            Button(action: {
-                                showActionMenu.toggle()
-                            }) {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 10.5, weight: .bold))
-                                    .foregroundColor(.white.opacity(0.9))
-                                    .frame(width: 26, height: 26)
-                                    .background(Color.black.opacity(0.75))
-                                    .clipShape(Circle())
-                                    .overlay(Circle().stroke(Color.white.opacity(0.2), lineWidth: 0.8))
-                            }
-                            .buttonStyle(.plain)
-                            .popover(isPresented: $showActionMenu, arrowEdge: .bottom) {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Button(action: {
-                                        showActionMenu = false
-                                        withAnimation {
-                                            watchlistManager.removeHistory(id: item.mediaItem.id)
-                                        }
-                                    }) {
-                                        HStack(spacing: 8) {
-                                            Image(systemName: "xmark.circle")
-                                                .foregroundColor(.red.opacity(0.9))
-                                            Text("Remove from Continue Watching")
-                                                .font(.system(size: 12, weight: .medium))
-                                                .foregroundColor(.white)
-                                        }
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 6)
-                                    }
-                                    .buttonStyle(.plain)
-
-                                    Button(action: {
-                                        showActionMenu = false
-                                        withAnimation {
-                                            if !watchlistManager.isWatchlisted(id: item.mediaItem.id) {
-                                                watchlistManager.toggleWatchlist(item.mediaItem)
-                                            }
-                                        }
-                                    }) {
-                                        HStack(spacing: 8) {
-                                            Image(systemName: "bookmark")
-                                                .foregroundColor(Color(red: 0.96, green: 0.84, blue: 0.44))
-                                            Text(watchlistManager.isWatchlisted(id: item.mediaItem.id) ? "Already in Watchlist" : "Add to Watchlist")
-                                                .font(.system(size: 12, weight: .medium))
-                                                .foregroundColor(.white)
-                                        }
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 6)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                                .padding(8)
-                                .background(Color(red: 0.12, green: 0.12, blue: 0.14))
-                            }
+        VStack(alignment: .leading, spacing: 8) {
+            ZStack(alignment: .topTrailing) {
+                // Main Playable Artwork Card
+                Button(action: {
+                    if isRemoveArmed {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            isRemoveArmed = false
                         }
-                        Spacer()
+                    } else {
+                        onTap()
                     }
-                    .padding(8)
-
-                    // Center translucent play button only on hover
-                    if isHovered {
-                        Circle()
-                            .fill(Color.black.opacity(0.65))
-                            .frame(width: 44, height: 44)
+                }) {
+                    ZStack(alignment: .bottomLeading) {
+                        CachedImage(url: item.mediaItem.backdropUrl ?? item.mediaItem.posterUrl, maxPixel: 640)
+                            .frame(width: 288, height: 162)
+                            .scaleEffect(isHovered ? 1.03 : 1.0)
+                            .grayscale(isHovered ? 0.0 : 0.45)
+                            .contrast(isHovered ? 1.04 : 1.10)
+                            .saturation(isHovered ? 1.06 : 0.96)
+                            .brightness(isHovered ? 0.03 : 0.0)
                             .overlay(
-                                Image(systemName: "play.fill")
-                                    .font(.system(size: 16, weight: .bold))
-                                    .foregroundColor(.white)
-                                    .offset(x: 1.5)
+                                CinematicFilmTone.candle
+                                    .blendMode(.overlay)
+                                    .opacity(isHovered ? 0.02 : 0.10)
                             )
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-                            .transition(.opacity)
-                    }
+                            .overlay(FilmGrainOverlay(opacity: isHovered ? 0.04 : 0.14))
+                            .compositingGroup()
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .animation(.easeOut(duration: 0.36), value: isHovered)
 
-                    // Red bottom progress bar matching Watchlist
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Rectangle()
-                                .fill(Color.black.opacity(0.6))
-                                .frame(height: 3.5)
-                            Rectangle()
-                                .fill(Color(red: 0.92, green: 0.22, blue: 0.22))
-                                .frame(width: geo.size.width * CGFloat(item.progressFraction), height: 3.5)
+                        // Overlay Horizontal Logo Art if available
+                        if let logo = item.mediaItem.initialLogoURL {
+                            CachedImage(url: logo, maxPixel: 400, contentMode: .fit, transparentBackground: true)
+                                .frame(maxWidth: 160, maxHeight: 44, alignment: .bottomLeading)
+                                .shadow(color: .black.opacity(0.85), radius: 6, x: 0, y: 2)
+                                .padding(12)
+                                .padding(.bottom, 6)
                         }
-                    }
-                    .frame(height: 3.5)
-                }
-                .frame(width: 288, height: 162)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(isHovered ? Color.white.opacity(0.55) : Color.white.opacity(0.12), lineWidth: 1.2)
-                )
-                .shadow(
-                    color: Color.white.opacity(isHovered ? 0.38 : 0.0),
-                    radius: isHovered ? 16 : 0,
-                    x: 0,
-                    y: isHovered ? 5 : 0
-                )
-                .offset(y: isHovered ? -3 : 0)
 
-                // Clean Typography: NO BOX around the text
+                        // Center translucent play button only on hover (hidden while X is armed)
+                        if isHovered && !isRemoveArmed {
+                            Circle()
+                                .fill(Color.black.opacity(0.65))
+                                .frame(width: 44, height: 44)
+                                .overlay(
+                                    Image(systemName: "play.fill")
+                                        .font(.system(size: 16, weight: .bold))
+                                        .foregroundColor(.white)
+                                        .offset(x: 1.5)
+                                )
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                                .transition(.opacity)
+                        }
+
+                        // Bottom progress bar
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Rectangle()
+                                    .fill(Color.black.opacity(0.6))
+                                    .frame(height: 3.5)
+                                Rectangle()
+                                    .fill(Color(red: 0.92, green: 0.22, blue: 0.22))
+                                    .frame(width: geo.size.width * CGFloat(item.progressFraction), height: 3.5)
+                            }
+                        }
+                        .frame(height: 3.5)
+                    }
+                    .frame(width: 288, height: 162)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                // Top-Right Action Stack:
+                // 1st click on X -> arms removal (X stays in EXACT same spot!) and reveals Bookmark button directly underneath it
+                // 2nd click on X -> removes item from Continue Watching immediately
+                VStack(alignment: .trailing, spacing: 6) {
+                    Button(action: {
+                        if isRemoveArmed {
+                            withAnimation(.easeInOut(duration: 0.22)) {
+                                isRemoveArmed = false
+                                watchlistManager.removeHistory(id: item.mediaItem.id)
+                            }
+                        } else {
+                            withAnimation(.spring(response: 0.26, dampingFraction: 0.78)) {
+                                isRemoveArmed = true
+                            }
+                        }
+                    }) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(width: 26, height: 26)
+                            .background(
+                                isRemoveArmed
+                                    ? Color(red: 0.88, green: 0.20, blue: 0.24).opacity(0.95)
+                                    : Color.black.opacity(0.75)
+                            )
+                            .clipShape(Circle())
+                            .overlay(
+                                Circle().stroke(
+                                    isRemoveArmed ? Color.white.opacity(0.65) : Color.white.opacity(0.20),
+                                    lineWidth: isRemoveArmed ? 1.1 : 0.8
+                                )
+                            )
+                            .shadow(
+                                color: isRemoveArmed ? Color(red: 0.90, green: 0.20, blue: 0.24).opacity(0.55) : .clear,
+                                radius: isRemoveArmed ? 8 : 0
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help(isRemoveArmed ? "Click again to remove from Continue Watching" : "Remove or save to Watchlist")
+
+                    // Second Button Appears Directly Underneath X
+                    if isRemoveArmed {
+                        let isSaved = watchlistManager.isWatchlisted(id: item.mediaItem.id)
+                        Button(action: {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                watchlistManager.toggleWatchlist(item.mediaItem)
+                                isRemoveArmed = false
+                            }
+                        }) {
+                            Image(systemName: isSaved ? "bookmark.fill" : "bookmark")
+                                .font(.system(size: 10.5, weight: .bold))
+                                .foregroundColor(isSaved ? SoftTone.sand.color : .white)
+                                .frame(width: 26, height: 26)
+                                .background(Color.black.opacity(0.84))
+                                .clipShape(Circle())
+                                .overlay(
+                                    Circle().stroke(
+                                        isSaved ? SoftTone.sand.color.opacity(0.65) : Color.white.opacity(0.25),
+                                        lineWidth: 0.9
+                                    )
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help(isSaved ? "Remove from Watchlist" : "Add to Watchlist")
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
+                }
+                .padding(8)
+            }
+            .frame(width: 288, height: 162)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(isHovered ? Color.white.opacity(0.55) : Color.white.opacity(0.12), lineWidth: 1.2)
+            )
+            .shadow(
+                color: Color.white.opacity(isHovered ? 0.38 : 0.0),
+                radius: isHovered ? 16 : 0,
+                x: 0,
+                y: isHovered ? 5 : 0
+            )
+            .offset(y: isHovered ? -3 : 0)
+
+            // Clean Typography: NO BOX around the text
+            Button(action: onTap) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(item.mediaItem.title)
                         .font(.system(size: 13.5, weight: .semibold))
@@ -846,7 +1033,6 @@ struct ContinueWatchingCard: View {
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundColor(.white.opacity(0.65))
 
-                            // Linear Run Indicator: Green icon + % progress ONLY if linear run
                             let isLinear = watchlistManager.isLinearWatchingRun(showID: item.mediaItem.id, currentSeason: s, currentEpisode: e)
                             if isLinear {
                                 let pct = watchlistManager.showProgressPercent(showID: item.mediaItem.id, currentSeason: s, currentEpisode: e)
@@ -871,14 +1057,20 @@ struct ContinueWatchingCard: View {
                     }
                 }
                 .padding(.top, 2)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(width: 288)
-            .animation(.easeInOut(duration: 0.22), value: isHovered)
-            .onHover { hovering in
-                isHovered = hovering
+            .buttonStyle(.plain)
+        }
+        .frame(width: 288)
+        .animation(.easeInOut(duration: 0.22), value: isHovered)
+        .onHover { hovering in
+            isHovered = hovering
+            if !hovering && isRemoveArmed {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    isRemoveArmed = false
+                }
             }
         }
-        .buttonStyle(.plain)
     }
 }
 
@@ -889,7 +1081,7 @@ struct BestMatchSpotlightCard: View {
 
     var body: some View {
         HStack(spacing: 20) {
-            CachedImage(url: item.posterUrl, fallbackURL: item.posterURL, maxPixel: 400)
+            UniversalPosterImage(item: item, maxPixel: 400)
                 .frame(width: 120, height: 180)
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 

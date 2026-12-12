@@ -175,7 +175,7 @@ struct DownloadsView: View {
                                     }) {
                                         VStack(alignment: .leading, spacing: 8) {
                                             ZStack(alignment: .bottomLeading) {
-                                                CachedImage(url: item.posterURL, maxPixel: 400)
+                                                UniversalPosterImage(item: item, maxPixel: 400)
                                                     .aspectRatio(2/3, contentMode: .fill)
                                                     .frame(maxWidth: .infinity)
                                                     .cornerRadius(12)

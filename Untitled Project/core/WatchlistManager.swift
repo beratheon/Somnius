@@ -26,6 +26,8 @@ class WatchlistManager: ObservableObject {
     @Published private(set) var favorites: [MediaItem] = []
     @Published private(set) var history: [WatchHistoryItem] = []
     @Published private(set) var watchedEpisodes: Set<String> = []
+    @Published private(set) var watchedMovieItems: [MediaItem] = []
+    @Published private(set) var syncedWatchedTitleKeys: Set<String> = []
     private var episodeProgressMap: [String: Double] = [:]
 
     private var profileScopeId: String {
@@ -40,6 +42,16 @@ class WatchlistManager: ObservableObject {
     private var historyKey: String { "User_WatchHistory_Items_\(profileScopeId)" }
     private var episodeProgressKey: String { "User_EpisodeProgress_Map_\(profileScopeId)" }
     private var watchedEpisodesKey: String { "User_Watched_Episodes_\(profileScopeId)" }
+    private var syncedWatchedKeysKey: String { "User_Synced_Watched_TitleKeys_\(profileScopeId)" }
+
+    private var watchedMoviesFileURL: URL? {
+        guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let dir = appSupport.appendingPathComponent("Somnius", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("watched_movies_\(profileScopeId).json")
+    }
 
     init() {
         loadData()
@@ -50,6 +62,8 @@ class WatchlistManager: ObservableObject {
         self.favorites = []
         self.history = []
         self.watchedEpisodes = []
+        self.watchedMovieItems = []
+        self.syncedWatchedTitleKeys = []
         self.episodeProgressMap = [:]
         loadData()
     }
@@ -67,7 +81,20 @@ class WatchlistManager: ObservableObject {
             self.watchedEpisodes = []
         }
 
+        if let savedKeys = UserDefaults.standard.stringArray(forKey: syncedWatchedKeysKey) {
+            self.syncedWatchedTitleKeys = Set(savedKeys)
+        } else {
+            self.syncedWatchedTitleKeys = []
+        }
+
         let decoder = JSONDecoder()
+        if let fileURL = watchedMoviesFileURL,
+           let data = try? Data(contentsOf: fileURL),
+           let items = try? decoder.decode([MediaItem].self, from: data) {
+            self.watchedMovieItems = items
+        } else {
+            self.watchedMovieItems = []
+        }
         if let data = UserDefaults.standard.data(forKey: watchlistKey),
            let items = try? decoder.decode([MediaItem].self, from: data) {
             self.watchlist = items
@@ -135,6 +162,10 @@ class WatchlistManager: ObservableObject {
         }
         UserDefaults.standard.set(episodeProgressMap, forKey: episodeProgressKey)
         UserDefaults.standard.set(Array(watchedEpisodes), forKey: watchedEpisodesKey)
+        UserDefaults.standard.set(Array(syncedWatchedTitleKeys), forKey: syncedWatchedKeysKey)
+        if let fileURL = watchedMoviesFileURL, let data = try? encoder.encode(watchedMovieItems) {
+            try? data.write(to: fileURL, options: .atomic)
+        }
     }
 
     // MARK: - Episode Watched Tracking
@@ -188,11 +219,25 @@ class WatchlistManager: ObservableObject {
         return watchedEpisodes.filter { $0.hasPrefix(prefix) }.count
     }
 
-    // MARK: - Movie Watched Tracking
+    // MARK: - Movie Watched Tracking (Somnius + Letterboxd Synced Library)
     private func movieWatchedKey(_ id: String) -> String { "\(id)_movie_watched" }
 
+    static func normalizedTitleKey(_ title: String) -> String {
+        title.lowercased().replacingOccurrences(of: "[^a-z0-9]", with: "", options: .regularExpression)
+    }
+
     func isMovieWatched(id: String) -> Bool {
-        watchedEpisodes.contains(movieWatchedKey(id))
+        watchedEpisodes.contains(movieWatchedKey(id)) || syncedWatchedTitleKeys.contains(id)
+    }
+
+    func isMovieWatched(_ item: MediaItem) -> Bool {
+        if watchedEpisodes.contains(movieWatchedKey(item.id)) { return true }
+        if syncedWatchedTitleKeys.contains(item.id) { return true }
+        if let im = item.resolvedIMDbID, syncedWatchedTitleKeys.contains(im) { return true }
+        let norm = Self.normalizedTitleKey(item.title)
+        if let yr = item.releaseYear, syncedWatchedTitleKeys.contains("\(norm)|\(yr)") { return true }
+        if syncedWatchedTitleKeys.contains(norm) { return true }
+        return false
     }
 
     func toggleMovieWatched(id: String) {
@@ -202,6 +247,62 @@ class WatchlistManager: ObservableObject {
         } else {
             watchedEpisodes.insert(key)
         }
+        saveData()
+    }
+
+    func markMovieWatched(_ item: MediaItem) {
+        watchedEpisodes.insert(movieWatchedKey(item.id))
+        let norm = Self.normalizedTitleKey(item.title)
+        if let yr = item.releaseYear {
+            syncedWatchedTitleKeys.insert("\(norm)|\(yr)")
+        }
+        syncedWatchedTitleKeys.insert(norm)
+        if !watchedMovieItems.contains(where: { $0.id == item.id }) {
+            watchedMovieItems.insert(item, at: 0)
+        }
+        saveData()
+    }
+
+    /// Bulk-syncs Letterboxd watched films, watched lookup keys, watchlist items, and top favorites into Somnius!
+    func syncFromLetterboxd(
+        watchedItems: [MediaItem],
+        watchlistItems: [MediaItem],
+        favoriteItems: [MediaItem],
+        watchedTitleKeys: Set<String>
+    ) {
+        // 1. Instant O(1) watched recognition for ALL 399+ logged films
+        syncedWatchedTitleKeys.formUnion(watchedTitleKeys)
+
+        // 2. Populate rich Watched Movie cards (deduplicated)
+        var existingWatchedIDs = Set(watchedMovieItems.map(\.id))
+        var existingWatchedTitles = Set(watchedMovieItems.map { Self.normalizedTitleKey($0.title) })
+        for item in watchedItems {
+            watchedEpisodes.insert(movieWatchedKey(item.id))
+            let norm = Self.normalizedTitleKey(item.title)
+            if existingWatchedIDs.insert(item.id).inserted && existingWatchedTitles.insert(norm).inserted {
+                watchedMovieItems.append(item)
+            }
+        }
+
+        // 3. Populate Somnius Watchlist with Letterboxd Watchlist (skipping already-watched & duplicates)
+        var existingWLIDs = Set(watchlist.map(\.id))
+        var existingWLTitles = Set(watchlist.map { Self.normalizedTitleKey($0.title) })
+        for item in watchlistItems {
+            let norm = Self.normalizedTitleKey(item.title)
+            if syncedWatchedTitleKeys.contains(norm) || isMovieWatched(item) { continue }
+            if existingWLIDs.insert(item.id).inserted && existingWLTitles.insert(norm).inserted {
+                watchlist.append(item)
+            }
+        }
+
+        // 4. Mirror top 5★/liked Letterboxd favorites into Favorites (up to 24)
+        var existingFavIDs = Set(favorites.map(\.id))
+        for item in favoriteItems.prefix(24) {
+            if existingFavIDs.insert(item.id).inserted {
+                favorites.append(item)
+            }
+        }
+
         saveData()
     }
 

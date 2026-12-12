@@ -87,14 +87,27 @@ actor ImagePipeline {
 
     private let session: URLSession = {
         let config = URLSessionConfiguration.default
-        config.urlCache = URLCache(memoryCapacity: 64 * 1024 * 1024, diskCapacity: 512 * 1024 * 1024)
+        config.urlCache = URLCache(memoryCapacity: 96 * 1024 * 1024, diskCapacity: 768 * 1024 * 1024)
         config.requestCachePolicy = .returnCacheDataElseLoad
-        config.httpMaximumConnectionsPerHost = 8
+        config.httpMaximumConnectionsPerHost = 16
+        config.timeoutIntervalForRequest = 10.0
+        config.waitsForConnectivity = false
         return URLSession(configuration: config)
     }()
 
     nonisolated func cached(_ url: URL, maxPixel: CGFloat) -> NSImage? {
         ImageMemoryCache.shared.get(Self.key(url, maxPixel))
+    }
+
+    /// Quietly downloads & decodes images into RAM ahead of time (Hero slides, logos, visible rows).
+    func prefetch(urls: [URL], maxPixel: CGFloat) {
+        for url in urls {
+            let key = Self.key(url, maxPixel)
+            if ImageMemoryCache.shared.get(key) != nil || inFlight[key] != nil { continue }
+            Task(priority: .utility) {
+                _ = await self.image(for: url, maxPixel: maxPixel)
+            }
+        }
     }
 
     private static func key(_ url: URL, _ maxPixel: CGFloat) -> NSString {
@@ -132,7 +145,7 @@ actor ImagePipeline {
     }
 }
 
-/// Drop-in replacement for AsyncImage: cached, downsampled off the main thread, soft fade-in.
+/// Drop-in replacement for AsyncImage: synchronous Frame-0 RAM hit, off-main-thread downsampling, soft fade-in.
 struct CachedImage: View {
     let url: URL?
     var fallbackURL: URL? = nil
@@ -142,16 +155,27 @@ struct CachedImage: View {
 
     @State private var image: NSImage?
 
+    private var instantCachedImage: NSImage? {
+        if let image { return image }
+        if let url, let hit = ImagePipeline.shared.cached(url, maxPixel: maxPixel) {
+            return hit
+        }
+        if let fallback = fallbackURL, let hit = ImagePipeline.shared.cached(fallback, maxPixel: maxPixel) {
+            return hit
+        }
+        return nil
+    }
+
     var body: some View {
+        let displayed = instantCachedImage
         ZStack {
-            if !transparentBackground {
-                Color(red: 0.12, green: 0.12, blue: 0.14)
+            if !transparentBackground && displayed == nil {
+                Color(red: 0.11, green: 0.11, blue: 0.13)
             }
-            if let image {
-                Image(nsImage: image)
+            if let displayed {
+                Image(nsImage: displayed)
                     .resizable()
                     .aspectRatio(contentMode: contentMode)
-                    .transition(.opacity)
             }
         }
         .task(id: url) {
@@ -178,7 +202,7 @@ struct CachedImage: View {
             loaded = await ImagePipeline.shared.image(for: fallback, maxPixel: maxPixel)
         }
         if !Task.isCancelled {
-            withAnimation(.easeOut(duration: 0.2)) { image = loaded }
+            withAnimation(.easeOut(duration: 0.16)) { image = loaded }
         }
     }
 
@@ -189,8 +213,38 @@ struct CachedImage: View {
         }
         let loaded = await ImagePipeline.shared.image(for: targetURL, maxPixel: maxPixel)
         if !Task.isCancelled {
-            withAnimation(.easeOut(duration: 0.2)) { image = loaded }
+            withAnimation(.easeOut(duration: 0.16)) { image = loaded }
         }
+    }
+}
+
+/// Universal Poster View: ALWAYS renders `https://btttr.cc/poster-rq/imdb/poster-default/{imdb_id}.jpg?rs=IM`
+/// even for TMDB-generated / custom / Letterboxd items by resolving & caching their IMDb ID automatically!
+struct UniversalPosterImage: View {
+    let item: MediaItem
+    var maxPixel: CGFloat = 700
+
+    @State private var resolvedUniversalURL: URL? = nil
+
+    private var activeURL: URL? {
+        if let resolved = resolvedUniversalURL { return resolved }
+        if let cachedIMDb = UniversalPosterCache.shared.cachedIMDbID(for: item) {
+            return UniversalPosterCache.posterURL(forIMDbID: cachedIMDb)
+        }
+        return item.posterUrl
+    }
+
+    var body: some View {
+        CachedImage(url: activeURL, fallbackURL: item.posterURL, maxPixel: maxPixel)
+            .task(id: item.id) {
+                if let cachedIMDb = UniversalPosterCache.shared.cachedIMDbID(for: item) {
+                    resolvedUniversalURL = UniversalPosterCache.posterURL(forIMDbID: cachedIMDb)
+                    return
+                }
+                if let url = await UniversalPosterCache.shared.resolvePosterURL(for: item), !Task.isCancelled {
+                    resolvedUniversalURL = url
+                }
+            }
     }
 }
 

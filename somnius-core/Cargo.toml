@@ -1,0 +1,16 @@
+[package]
+name = "somnius-core"
+version = "2.0.0"
+edition = "2021"
+description = "Native Rust streaming intelligence, adaptive bandwidth orientation, and zero-copy source ranking engine for Somnius"
+
+[lib]
+name = "somnius_core"
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

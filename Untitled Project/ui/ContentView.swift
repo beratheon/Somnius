@@ -1,27 +1,22 @@
 import SwiftUI
 import Combine
+#if os(macOS)
+import AppKit
+#endif
 
 struct ContentView: View {
     @StateObject private var viewModel = ContentViewModel()
-    @State private var selectedMediaItem: MediaItem?
-    @State private var detailMediaItem: MediaItem?
-    @State private var playingSeason: Int? = nil
-    @State private var playingEpisode: Int? = nil
-
-    @State private var scrapedLinks: [AggregatedLink] = []
-    @State private var selectedStreamURL: URL? = nil
-    @State private var showPlayer: Bool = false
-    @State private var isFetchingStreams: Bool = false
-    @State private var hasFinishedScraping: Bool = false
+    @ObservedObject private var playback = PlaybackCoordinator.shared
     @ObservedObject private var accountManager = AccountManager.shared
     @ObservedObject private var remoteGatekeeper = RemoteGatekeeper.shared
-    @State private var showStreamPicker: Bool = false
-    @State private var isPreparingStream: Bool = false
-    @State private var preparingStreamTitle: String? = nil
-    @State private var preparingStreamSubtitle: String? = nil
+    @ObservedObject private var themeManager = ThemeManager.shared
+    @ObservedObject private var paletteEngine = AmbientPaletteEngine.shared
+
     @State private var showProfileModal: Bool = false
-    @State private var errorMessage: String? = nil
+    @State private var showCommandPalette: Bool = false
     @State private var hasCompletedOnboarding: Bool = Config.hasCompletedOnboarding
+
+    @Namespace private var navPillNamespace
 
     enum MainNavigationTab: String, CaseIterable {
         case home = "Home"
@@ -31,6 +26,11 @@ struct ContentView: View {
         case watchlist = "Watchlist"
         case downloads = "Downloads"
         case settings = "Settings"
+
+        /// Primary browse tabs displayed in the center glass dock
+        static var primaryTabs: [MainNavigationTab] {
+            [.home, .discover, .movies, .series, .watchlist, .downloads]
+        }
     }
 
     @State private var currentTab: MainNavigationTab = .home
@@ -50,223 +50,122 @@ struct ContentView: View {
                 .transition(.opacity)
                 .zIndex(300)
             } else {
-                // Dark Minimal Background
-                Color(red: 0.07, green: 0.07, blue: 0.08)
-                    .ignoresSafeArea()
+                // Dynamic Living Cinema Atmosphere (Theme-aware + Adaptive Film Backdrop Aura)
+                AmbientCinemaBackdrop()
 
-                if !showPlayer {
+                if !playback.showPlayer {
                     VStack(spacing: 0) {
-                        // Header Bar (Apple TV+ / macOS Native Aesthetic)
-                        HStack(alignment: .center, spacing: 16) {
-                            // Somnius Branding & Top Nav Tabs
-                            HStack(spacing: 12) {
-                                // Claude-like minimalist full moon icon (no emoji) - 25% larger
-                                ZStack {
-                                    Circle()
-                                        .fill(
-                                            RadialGradient(
-                                                gradient: Gradient(colors: [Color.white, Color(white: 0.85)]),
-                                                center: .center,
-                                                startRadius: 2,
-                                                endRadius: 11
-                                            )
-                                        )
-                                        .frame(width: 21, height: 21)
-                                        .shadow(color: Color.white.opacity(0.45), radius: 6, x: 0, y: 0)
-                                }
+                        // Refined Floating Glass Cinema Header
+                        cinemaHeaderBar
 
-                                Text("Somnius")
-                                    .font(.custom("Baskerville", size: 26))
-                                    .foregroundColor(.white)
-                                    .tracking(0.6)
-                            }
-                            .frame(height: 34)
-
-                            // Top Navigation Links (Home, Discover, Movies, Series, Watchlist, Downloads, Settings)
-                            HStack(alignment: .center, spacing: 6) {
-                                ForEach(MainNavigationTab.allCases, id: \.self) { tab in
-                                    HeaderNavTabPill(
-                                        tab: tab,
-                                        isSelected: currentTab == tab,
-                                        action: {
-                                            withAnimation(.easeInOut(duration: 0.2)) {
-                                                currentTab = tab
-                                            }
-                                        }
-                                    )
-                                }
-
-                                // Support Patreon Button (Directly next to Settings)
-                                HeaderPatreonPill()
-                            }
-                            .frame(height: 34)
-                            .padding(.leading, 8)
-
-                            Spacer(minLength: 16)
-
-                            // Search Bar Widget in Header
-                            headerSearchBar
-
-                            Spacer(minLength: 16)
-
-                            // Profile Switcher Pill
-                            headerProfilePill
-                        }
-                        .frame(height: 34)
-                    .padding(.leading, 28)
-                    .padding(.trailing, 28)
-                    .padding(.top, 28)
-                    .padding(.bottom, 14)
-                    .background(.ultraThinMaterial)
-                    .overlay(
-                        VStack {
-                            Spacer()
-                            Rectangle()
-                                .fill(Color.white.opacity(0.08))
-                                .frame(height: 1)
-                        }
-                    )
-
-                    // Main Content based on Tab (Home, Discover, Movies, Series, Watchlist, Downloads, Settings)
-                    mainTabContent
+                        // Active Tab Content
+                        mainTabContent
+                    }
                 }
             }
-            }
 
-            // Internal Player View Fullscreen Sheet / Overlay
-            if showPlayer, let url = selectedStreamURL {
+            // Internal Player View Fullscreen Overlay
+            if playback.showPlayer, let url = playback.selectedStreamURL {
                 PlayerView(
                     streamURL: url,
-                    mediaItem: selectedMediaItem,
-                    currentSeason: playingSeason,
-                    currentEpisode: playingEpisode,
-                    initialLinks: scrapedLinks,
+                    mediaItem: playback.selectedMediaItem,
+                    currentSeason: playback.playingSeason,
+                    currentEpisode: playback.playingEpisode,
+                    initialLinks: playback.scrapedLinks,
                     onDismiss: {
-                        showPlayer = false
-                        selectedStreamURL = nil
-                        isPreparingStream = false
-                        KSPlayerEngine.shared.shutdown()
-                        AggregatorService.stopAndCleanAllTorrentMissions()
-                        if let sel = selectedMediaItem {
-                            detailMediaItem = sel
-                        }
+                        playback.dismissPlayerToDetails()
                     },
                     onReturnHome: {
-                        showPlayer = false
-                        selectedStreamURL = nil
-                        isPreparingStream = false
-                        selectedMediaItem = nil
-                        detailMediaItem = nil
+                        playback.dismissPlayerToHome()
                         currentTab = .home
-                        KSPlayerEngine.shared.shutdown()
-                        AggregatorService.stopAndCleanAllTorrentMissions()
                     },
                     onSelectRecommendation: { recMovie in
-                        showPlayer = false
-                        selectedStreamURL = nil
-                        isPreparingStream = false
-                        selectedMediaItem = recMovie
-                        detailMediaItem = recMovie
-                        KSPlayerEngine.shared.shutdown()
-                        AggregatorService.stopAndCleanAllTorrentMissions()
+                        playback.selectRecommendationFromPlayer(recMovie)
                     }
                 )
-                .id(url.absoluteString + "_\(playingSeason ?? 0)_\(playingEpisode ?? 0)")
+                .id(url.absoluteString + "_\(playback.playingSeason ?? 0)_\(playback.playingEpisode ?? 0)")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .ignoresSafeArea()
                 .transition(.opacity)
                 .zIndex(200)
             }
 
-            // 1-Second Profile Switch Loading Screen (Takes over entire screen)
-            if accountManager.isSwitchingProfile {
-                let target = accountManager.switchingProfileTarget ?? accountManager.activeAccount
-                ZStack {
-                    Color.black.opacity(0.96)
-                        .ignoresSafeArea()
-
-                    // Ambient glow of profile color
-                    RadialGradient(
-                        colors: [
-                            AccountManager.colorForName(target?.avatarColor ?? "purple").opacity(0.25),
-                            Color.clear
-                        ],
-                        center: .center,
-                        startRadius: 20,
-                        endRadius: 360
-                    )
-                    .ignoresSafeArea()
-
-                    VStack(spacing: 24) {
-                        ZStack {
-                            Circle()
-                                .fill(AccountManager.colorForName(target?.avatarColor ?? "purple").opacity(0.2))
-                                .frame(width: 110, height: 110)
-                                .overlay(
-                                    Circle()
-                                        .stroke(AccountManager.colorForName(target?.avatarColor ?? "purple").opacity(0.8), lineWidth: 3)
-                                )
-                                .shadow(color: AccountManager.colorForName(target?.avatarColor ?? "purple").opacity(0.5), radius: 20, x: 0, y: 8)
-
-                            Image(systemName: target?.avatarIcon ?? "person.fill")
-                                .font(.system(size: 48, weight: .semibold))
-                                .foregroundColor(AccountManager.colorForName(target?.avatarColor ?? "purple"))
+            // Full-Window Profile Selector & Setup Page (Sits on top of everything — zero macOS sheet box)
+            if accountManager.showAccountModal && accountManager.activeAccount != nil && hasCompletedOnboarding {
+                AccountSetupView(
+                    onComplete: {
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            accountManager.showAccountModal = false
                         }
-
-                        VStack(spacing: 8) {
-                            Text("Switching to \(target?.username ?? "Profile")...")
-                                .font(.custom("Baskerville", size: 26))
-                                .foregroundColor(.white)
-
-                            Text("Loading personal watchlist, history & settings")
-                                .font(.subheadline)
-                                .foregroundColor(.white.opacity(0.6))
+                        WatchlistManager.shared.reloadForCurrentProfile()
+                        viewModel.fetchContent()
+                    },
+                    onDismiss: {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            accountManager.showAccountModal = false
                         }
-
-                        ProgressView()
-                            .progressViewStyle(CircularProgressViewStyle(tint: .white))
-                            .scaleEffect(1.2)
-                            .padding(.top, 10)
                     }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                )
                 .transition(.opacity)
-                .zIndex(500)
+                .zIndex(460)
             }
 
-            // 13. Remote Gatekeeper & Update Notification Dialog Overlay
+            // Full-Window Profile Switch Confirmation Curtain (Sits above everything so profile switch is unmistakable)
+            if accountManager.isSwitchingProfile {
+                profileSwitchOverlay
+                    .zIndex(520)
+            }
+
+            // Somnius Spotlight Command Palette (⌘K)
+            if showCommandPalette && !playback.showPlayer {
+                CommandPaletteView(
+                    viewModel: viewModel,
+                    onSelectMedia: { item in
+                        playback.openDetails(for: item)
+                    },
+                    onPlayMedia: { item, season, episode in
+                        Task {
+                            await playback.autoPlayMediaItem(item, season: season, episode: episode)
+                        }
+                    },
+                    onNavigateTab: { tab in
+                        withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                            currentTab = tab
+                        }
+                    },
+                    onDismiss: {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            showCommandPalette = false
+                        }
+                    }
+                )
+                .transition(.opacity.combined(with: .scale(scale: 0.985, anchor: .top)))
+                .zIndex(450)
+            }
+
+            // Remote Gatekeeper & Mandatory Auto-Update Notification Dialog Overlay
             if remoteGatekeeper.isLocked || remoteGatekeeper.showUpdateModal {
                 RemoteGatekeeperLockView()
             }
         }
         .preferredColorScheme(.dark)
         .ignoresSafeArea()
-        .sheet(isPresented: $showStreamPicker) {
+        .sheet(isPresented: $playback.showStreamPicker) {
             StreamSelectionSheet(
-                mediaItem: selectedMediaItem,
-                links: $scrapedLinks,
-                isLoading: $isFetchingStreams,
-                hasFinished: $hasFinishedScraping,
+                mediaItem: playback.selectedMediaItem,
+                links: $playback.scrapedLinks,
+                isLoading: $playback.isFetchingStreams,
+                hasFinished: $playback.hasFinishedScraping,
                 onSelect: { link in
-                    showStreamPicker = false
-                    withAnimation(.easeInOut(duration: 0.25)) {
-                        isPreparingStream = true
-                        preparingStreamTitle = selectedMediaItem?.title ?? "Movie"
-                        preparingStreamSubtitle = "\(link.resolutionBadge) • \(link.source) • \(link.quality)"
-                    }
+                    playback.showStreamPicker = false
                     Task {
-                        await playStream(link: link)
+                        await playback.playStream(link: link)
                     }
                 },
                 onAutoPlayBest: {
-                    showStreamPicker = false
-                    withAnimation(.easeInOut(duration: 0.25)) {
-                        isPreparingStream = true
-                        preparingStreamTitle = selectedMediaItem?.title ?? "Movie"
-                        preparingStreamSubtitle = "Auto-selecting best stream source…"
-                    }
+                    playback.showStreamPicker = false
                     Task {
-                        await autoPlayTopLink()
+                        await playback.autoPlayTopLink()
                     }
                 }
             )
@@ -276,153 +175,90 @@ struct ContentView: View {
             UserProfileView(
                 viewModel: viewModel,
                 onSelectMediaItem: { media in
-                    withAnimation {
-                        detailMediaItem = media
-                    }
+                    playback.openDetails(for: media)
                 },
                 onSelectTorrentLink: { linkString in
                     showProfileModal = false
                     Task {
-                        await playDirectLink(linkString)
+                        await playback.playDirectLink(linkString)
                     }
                 }
             )
         }
-        .sheet(isPresented: $accountManager.showAccountModal) {
-            AccountSetupView {
-                accountManager.showAccountModal = false
-                WatchlistManager.shared.reloadForCurrentProfile()
-                viewModel.fetchContent()
-            }
-            .frame(minWidth: 880, idealWidth: 940, minHeight: 650, idealHeight: 720)
-        }
         .onChange(of: accountManager.activeAccount?.id) { newId in
             if newId != nil {
                 WatchlistManager.shared.reloadForCurrentProfile()
+                LetterboxdImportEngine.shared.reloadForCurrentProfile()
+                LetterboxdImportEngine.shared.syncOnAppLaunch()
                 viewModel.fetchContent()
+                Task { await LivingCatalogEngine.shared.refreshLivingCatalogs(force: true) }
             }
         }
         .alert("Playback Notice", isPresented: Binding(
-            get: { errorMessage != nil },
-            set: { if !$0 { errorMessage = nil } }
+            get: { playback.errorMessage != nil },
+            set: { if !$0 { playback.errorMessage = nil } }
         )) {
-            Button("OK") { errorMessage = nil }
+            Button("OK") { playback.errorMessage = nil }
             Button("Choose Alternative Source") {
-                errorMessage = nil
-                hasFinishedScraping = true
-                showStreamPicker = true
+                playback.errorMessage = nil
+                playback.hasFinishedScraping = true
+                playback.showStreamPicker = true
             }
         } message: {
-            Text(errorMessage ?? "Unable to start stream")
+            Text(playback.errorMessage ?? "Unable to start stream")
         }
         .overlay {
-            // Global Floating Poster Preview Overlay (In-Window Overlay - Zero NSPopover click swallowing)
-            if !showPlayer && detailMediaItem == nil && !isPreparingStream {
+            // Global Floating Poster Preview Overlay
+            if !playback.showPlayer && playback.detailMediaItem == nil && !playback.isPreparingStream && !showCommandPalette && !accountManager.showAccountModal && !accountManager.isSwitchingProfile {
                 GlobalPosterHoverOverlay()
                     .zIndex(100)
             }
 
             // Mid-Screen Detail Modal Overlay
-            if let item = detailMediaItem, !showPlayer {
+            if let item = playback.detailMediaItem, !playback.showPlayer {
                 MediaDetailView(
                     item: item,
                     onPlay: { itemToPlay, season, episode in
                         Task {
-                            await autoPlayMediaItem(itemToPlay, season: season, episode: episode)
-                        }
-                    },
-                    onShowSources: { itemToPlay, season, episode in
-                        Task {
-                            await selectMediaAndScrape(itemToPlay, season: season, episode: episode)
+                            await playback.autoPlayMediaItem(itemToPlay, season: season, episode: episode)
                         }
                     },
                     onDismiss: {
-                        withAnimation {
-                            detailMediaItem = nil
-                        }
+                        playback.dismissDetails()
                     }
                 )
                 .transition(.opacity)
                 .zIndex(150)
             }
 
-            // Stream Resolution & Pre-Buffer Loading Screen
-            if isPreparingStream && !showPlayer {
-                StreamPreparingOverlay(
-                    title: preparingStreamTitle ?? selectedMediaItem?.title ?? "Movie",
-                    subtitle: preparingStreamSubtitle ?? "Connecting to stream...",
+            // Theatrical Screening Curtain Loading Screen
+            if playback.isPreparingStream && !playback.showPlayer {
+                CinematicCurtainOverlay(
+                    title: playback.preparingStreamTitle ?? playback.selectedMediaItem?.title ?? "Cinema",
+                    subtitle: playback.preparingStreamSubtitle ?? "Connecting to stream…",
+                    backdropURL: playback.preparingBackdropURL,
+                    stage: playback.preparingStage,
+                    qualityBadge: playback.preparingQualityBadge,
                     onCancel: {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            isPreparingStream = false
-                        }
-                        AggregatorService.stopAndCleanAllTorrentMissions()
-                        KSPlayerEngine.shared.shutdown()
+                        playback.cancelPreparing()
                     }
                 )
-                .transition(.opacity.combined(with: .scale(scale: 0.98)))
+                .transition(.opacity.combined(with: .scale(scale: 0.985)))
                 .zIndex(250)
             }
         }
         .onAppear {
             viewModel.fetchContent()
+            BandwidthEngine.shared.probeIfNeededOnLaunch()
+            AggregatorService.preBootLocalEngineIfNeeded()
+            LetterboxdImportEngine.shared.syncOnAppLaunch()
+            Task {
+                await LivingCatalogEngine.shared.refreshLivingCatalogs(force: false)
+            }
             Task {
                 await remoteGatekeeper.checkStatus()
             }
-            #if os(macOS)
-            if keyMonitor == nil {
-                keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-                    if let responder = NSApp.keyWindow?.firstResponder {
-                        if responder is NSText || responder is NSTextView || responder is NSTextField {
-                            return event
-                        }
-                    }
-                    if showPlayer { return event }
-
-                    if event.keyCode == 53 { // Esc
-                        if detailMediaItem != nil {
-                            return event
-                        }
-                        if currentTab != .home {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                currentTab = .home
-                            }
-                            return nil
-                        }
-                        return event
-                    }
-
-                    if let chars = event.charactersIgnoringModifiers, !chars.isEmpty {
-                        switch chars {
-                        case "1":
-                            withAnimation(.easeInOut(duration: 0.2)) { currentTab = .home }
-                            return nil
-                        case "2":
-                            withAnimation(.easeInOut(duration: 0.2)) { currentTab = .discover }
-                            return nil
-                        case "3":
-                            withAnimation(.easeInOut(duration: 0.2)) { currentTab = .movies }
-                            return nil
-                        case "4":
-                            withAnimation(.easeInOut(duration: 0.2)) { currentTab = .series }
-                            return nil
-                        case "5":
-                            withAnimation(.easeInOut(duration: 0.2)) { currentTab = .watchlist }
-                            return nil
-                        case "6":
-                            withAnimation(.easeInOut(duration: 0.2)) { currentTab = .downloads }
-                            return nil
-                        case "7":
-                            withAnimation(.easeInOut(duration: 0.2)) { currentTab = .settings }
-                            return nil
-                        default:
-                            break
-                        }
-                    }
-
-                    return event
-                }
-            }
-            #endif
+            installGlobalKeyMonitor()
         }
         .onDisappear {
             #if os(macOS)
@@ -433,43 +269,185 @@ struct ContentView: View {
             #endif
         }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("OpenProfileSettings"))) { _ in
-            withAnimation(.easeInOut(duration: 0.2)) {
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
                 currentTab = .settings
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("SwitchToDownloadsTab"))) { _ in
-            withAnimation(.easeInOut(duration: 0.2)) {
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
                 currentTab = .downloads
-                detailMediaItem = nil // dismiss detail modal so downloads tab is immediately visible
+                playback.detailMediaItem = nil
             }
         }
     }
 
-    // MARK: - Extracted Subviews for Performance & Fast Type-Checking
+    // MARK: - Refined Floating Glass Cinema Header
+    private var cinemaHeaderBar: some View {
+        HStack(alignment: .center, spacing: 14) {
+            // Somnius Luminous Moon Brand Mark
+            Button(action: {
+                withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                    currentTab = .home
+                    viewModel.clearSearch()
+                }
+            }) {
+                HStack(spacing: 11) {
+                    ZStack {
+                        Circle()
+                            .fill(paletteEngine.currentPalette.luminousAccent.opacity(0.32))
+                            .frame(width: 28, height: 28)
+                            .blur(radius: 6)
+
+                        Circle()
+                            .fill(
+                                RadialGradient(
+                                    gradient: Gradient(colors: [Color.white, Color(white: 0.84)]),
+                                    center: .center,
+                                    startRadius: 2,
+                                    endRadius: 11
+                                )
+                            )
+                            .frame(width: 20, height: 20)
+                            .shadow(color: Color.white.opacity(0.55), radius: 7, x: 0, y: 0)
+                    }
+
+                    Text("Somnius")
+                        .font(.custom("Baskerville", size: 25))
+                        .foregroundColor(.white)
+                        .tracking(0.6)
+                }
+            }
+            .buttonStyle(.plain)
+            .frame(height: 36)
+
+            // Sliding Glass Navigation Capsule
+            HStack(alignment: .center, spacing: 3) {
+                ForEach(MainNavigationTab.primaryTabs, id: \.self) { tab in
+                    HeaderNavTabPill(
+                        tab: tab,
+                        isSelected: currentTab == tab,
+                        namespace: navPillNamespace,
+                        accentColor: paletteEngine.currentPalette.luminousAccent,
+                        action: {
+                            withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                                currentTab = tab
+                            }
+                        }
+                    )
+                }
+            }
+            .padding(3)
+            .background(Color.white.opacity(0.05))
+            .clipShape(Capsule())
+            .overlay(Capsule().stroke(Color.white.opacity(0.09), lineWidth: 0.8))
+            .padding(.leading, 8)
+
+            Spacer(minLength: 12)
+
+            // Unified Spotlight Search + ⌘K Trigger Pill
+            headerSearchBar
+
+            // Utility Cluster: Patreon Heart, Settings Gear, Profile Switcher
+            HStack(spacing: 8) {
+                HeaderPatreonPill()
+
+                Button(action: {
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                        currentTab = (currentTab == .settings) ? .home : .settings
+                    }
+                }) {
+                    Image(systemName: currentTab == .settings ? "gearshape.fill" : "gearshape")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(currentTab == .settings ? .white : .white.opacity(0.7))
+                        .frame(width: 34, height: 34)
+                        .background(currentTab == .settings ? Color.white.opacity(0.16) : Color.white.opacity(0.06))
+                        .clipShape(Circle())
+                        .overlay(
+                            Circle().stroke(
+                                currentTab == .settings ? Color.white.opacity(0.4) : Color.white.opacity(0.11),
+                                lineWidth: 0.9
+                            )
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("Settings & Add-ons (7)")
+
+                headerProfilePill
+            }
+        }
+        .frame(height: 38)
+        .padding(.leading, 28)
+        .padding(.trailing, 28)
+        .padding(.top, 26)
+        .padding(.bottom, 13)
+        .background(.ultraThinMaterial)
+        .overlay(
+            VStack {
+                Spacer()
+                Rectangle()
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(0.04),
+                                paletteEngine.currentPalette.luminousAccent.opacity(0.18),
+                                Color.white.opacity(0.04)
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    )
+                    .frame(height: 1)
+            }
+        )
+    }
+
+    // MARK: - Search Pill with Direct ⌘K Spotlight Button
     private var headerSearchBar: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundColor(.white.opacity(0.45))
-            TextField("Search movies, TV series...", text: $viewModel.searchQuery)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundColor(.white.opacity(0.48))
+
+            TextField("Search films, series…", text: $viewModel.searchQuery)
                 .textFieldStyle(.plain)
-                .font(.system(size: 13))
+                .font(.system(size: 12.5))
                 .foregroundColor(.white)
                 .onSubmit {
                     viewModel.performSearch()
                 }
+
             if !viewModel.searchQuery.isEmpty {
                 Button(action: { viewModel.clearSearch() }) {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 13))
-                        .foregroundColor(.white.opacity(0.45))
+                        .foregroundColor(.white.opacity(0.48))
                 }
                 .buttonStyle(.plain)
+            } else {
+                Button(action: {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        showCommandPalette = true
+                    }
+                }) {
+                    Text("⌘K")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.62))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2.5)
+                        .background(Color.white.opacity(0.10))
+                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .stroke(Color.white.opacity(0.14), lineWidth: 0.6)
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("Open Somnius Spotlight & Cinema Commands (⌘K)")
             }
         }
-        .padding(.horizontal, 14)
-        .frame(width: 300, height: 34)
-        .background(Color.white.opacity(0.08))
+        .padding(.horizontal, 13)
+        .frame(minWidth: 200, idealWidth: 255, maxWidth: 280, minHeight: 34, maxHeight: 34)
+        .background(Color.white.opacity(0.07))
         .clipShape(Capsule())
         .overlay(Capsule().stroke(Color.white.opacity(0.12), lineWidth: 0.8))
     }
@@ -484,23 +462,81 @@ struct ContentView: View {
                         .fill(AccountManager.colorForName(accountManager.activeAccount?.avatarColor ?? "purple").opacity(0.35))
                         .frame(width: 22, height: 22)
                     Image(systemName: accountManager.activeAccount?.avatarIcon ?? "person.fill")
-                        .font(.system(size: 11, weight: .bold))
+                        .font(.system(size: 10.5, weight: .bold))
                         .foregroundColor(AccountManager.colorForName(accountManager.activeAccount?.avatarColor ?? "purple"))
                 }
                 Text(accountManager.activeAccount?.username ?? "Profile")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(.white)
+                    .lineLimit(1)
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.system(size: 8.5, weight: .semibold))
                     .foregroundColor(.white.opacity(0.5))
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 11)
             .frame(height: 34)
-            .background(Color.white.opacity(0.08))
+            .background(Color.white.opacity(0.07))
             .clipShape(Capsule())
             .overlay(Capsule().stroke(Color.white.opacity(0.12), lineWidth: 0.8))
         }
         .buttonStyle(.plain)
+    }
+
+    private var profileSwitchOverlay: some View {
+        let target = accountManager.switchingProfileTarget ?? accountManager.activeAccount
+        let tint = AccountManager.colorForName(target?.avatarColor ?? "purple")
+        return ZStack {
+            AmbientCinemaBackdrop()
+
+            Color.black.opacity(0.84)
+                .ignoresSafeArea()
+
+            RadialGradient(
+                colors: [tint.opacity(0.18), Color.clear],
+                center: .center,
+                startRadius: 10,
+                endRadius: 420
+            )
+            .ignoresSafeArea()
+
+            VStack(spacing: 26) {
+                ZStack {
+                    Circle()
+                        .fill(tint.opacity(0.16))
+                        .frame(width: 92, height: 92)
+                    Circle()
+                        .stroke(Color.white.opacity(0.32), lineWidth: 1)
+                        .frame(width: 92, height: 92)
+                        .shadow(color: tint.opacity(0.45), radius: 22, x: 0, y: 0)
+
+                    Image(systemName: target?.avatarIcon ?? "person.fill")
+                        .font(.system(size: 36, weight: .medium))
+                        .foregroundColor(.white)
+                }
+
+                VStack(spacing: 8) {
+                    Text("ACTIVE PROFILE")
+                        .font(.system(size: 10, weight: .bold))
+                        .tracking(2.2)
+                        .foregroundColor(SoftTone.sage.color)
+
+                    Text(target?.username ?? "Profile")
+                        .font(.custom("Baskerville", size: 36))
+                        .foregroundColor(.white)
+
+                    Text("Loading personal watchlist, watch history & cinema settings…")
+                        .font(.system(size: 13))
+                        .foregroundColor(.white.opacity(0.5))
+                }
+
+                ProgressView()
+                    .progressViewStyle(CircularProgressViewStyle(tint: .white.opacity(0.75)))
+                    .scaleEffect(0.85)
+                    .padding(.top, 4)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .transition(.opacity)
     }
 
     @ViewBuilder
@@ -509,32 +545,26 @@ struct ContentView: View {
             DiscoverTabView(
                 viewModel: viewModel,
                 onMediaSelected: { item in
-                    withAnimation {
-                        detailMediaItem = item
-                    }
+                    playback.openDetails(for: item)
                 },
                 onPlayMedia: { item in
                     Task {
-                        await autoPlayMediaItem(item)
+                        await playback.autoPlayMediaItem(item)
                     }
                 }
             )
         } else if currentTab == .downloads {
             DownloadsView(onMediaSelected: { item in
-                withAnimation {
-                    detailMediaItem = item
-                }
+                playback.openDetails(for: item)
             })
         } else if currentTab == .watchlist {
             WatchlistView(
                 onMediaSelected: { item in
-                    withAnimation {
-                        detailMediaItem = item
-                    }
+                    playback.openDetails(for: item)
                 },
                 onPlayContinueWatching: { hist in
                     Task {
-                        await autoPlayMediaItem(hist.mediaItem, season: hist.season, episode: hist.episode)
+                        await playback.autoPlayMediaItem(hist.mediaItem, season: hist.season, episode: hist.episode)
                     }
                 }
             )
@@ -543,13 +573,11 @@ struct ContentView: View {
                 viewModel: viewModel,
                 isEmbeddedPage: true,
                 onSelectMediaItem: { item in
-                    withAnimation {
-                        detailMediaItem = item
-                    }
+                    playback.openDetails(for: item)
                 },
                 onSelectTorrentLink: { linkString in
                     Task {
-                        await playDirectLink(linkString)
+                        await playback.playDirectLink(linkString)
                     }
                 }
             )
@@ -558,244 +586,120 @@ struct ContentView: View {
                 viewModel: viewModel,
                 filterCategory: currentTab == .movies ? "Movies" : (currentTab == .series ? "TV Shows" : "All"),
                 onMediaSelected: { item in
-                    withAnimation {
-                        detailMediaItem = item
-                    }
+                    playback.openDetails(for: item)
                 },
                 onOpenProfile: {
-                    withAnimation(.easeInOut(duration: 0.2)) {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
                         currentTab = .settings
                     }
                 },
                 onOpenWatchlist: {
-                    withAnimation(.easeInOut(duration: 0.2)) {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
                         currentTab = .watchlist
+                    }
+                },
+                onPlayMedia: { item in
+                    Task {
+                        await playback.autoPlayMediaItem(item)
                     }
                 },
                 onPlayContinueWatching: { hist in
                     Task {
-                        await autoPlayMediaItem(hist.mediaItem, season: hist.season, episode: hist.episode)
+                        await playback.autoPlayMediaItem(hist.mediaItem, season: hist.season, episode: hist.episode)
                     }
                 }
             )
         }
     }
 
-    @MainActor
-    private func selectMediaAndScrape(_ item: MediaItem, season: Int? = nil, episode: Int? = nil) async {
-        selectedMediaItem = item
-        playingSeason = season
-        playingEpisode = episode
-        isFetchingStreams = true
-        hasFinishedScraping = false
-        scrapedLinks = []
-        showStreamPicker = true
+    // MARK: - Global Keyboard Navigation & Shortcuts
+    private func installGlobalKeyMonitor() {
+        #if os(macOS)
+        guard keyMonitor == nil else { return }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            if playback.showPlayer { return event }
 
-        var lastBatchTime: Date = .distantPast
-        do {
-            let links = try await AggregatorService().fetchBestLinks(
-                tmdbID: item.id,
-                imdbID: item.resolvedIMDbID ?? item.imdbID,
-                type: item.type,
-                title: item.title,
-                year: item.releaseYear,
-                season: season,
-                episode: episode,
-                onBatch: { partialLinks in
-                    let now = Date()
-                    guard now.timeIntervalSince(lastBatchTime) >= 0.35 else { return }
-                    lastBatchTime = now
-                    Task { @MainActor in
-                        self.scrapedLinks = partialLinks
+            // ⌘K -> Toggle Somnius Spotlight Command Palette (even while focused in a field)
+            if event.modifierFlags.contains(.command),
+               let chars = event.charactersIgnoringModifiers?.lowercased(),
+               chars == "k" {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    showCommandPalette.toggle()
+                }
+                return nil
+            }
+
+            // ⌘⇧R -> Instant Watchlist / Catalog Roulette
+            if event.modifierFlags.contains([.command, .shift]),
+               let chars = event.charactersIgnoringModifiers?.lowercased(),
+               chars == "r" {
+                let pool = !WatchlistManager.shared.watchlist.isEmpty
+                    ? WatchlistManager.shared.watchlist
+                    : (viewModel.topRatedMovies + viewModel.trendingMovies)
+                if let pick = pool.randomElement() {
+                    showCommandPalette = false
+                    playback.openDetails(for: pick)
+                }
+                return nil
+            }
+
+            if showCommandPalette { return event }
+
+            if let responder = NSApp.keyWindow?.firstResponder {
+                if responder is NSText || responder is NSTextView || responder is NSTextField {
+                    return event
+                }
+            }
+
+            if event.keyCode == 53 { // Esc
+                if playback.detailMediaItem != nil {
+                    return event
+                }
+                if currentTab != .home {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                        currentTab = .home
                     }
+                    return nil
                 }
-            )
-            scrapedLinks = links
-            isFetchingStreams = false
-            hasFinishedScraping = true
-        } catch {
-            isFetchingStreams = false
-            hasFinishedScraping = true
-            errorMessage = "Scraper error: \(error.localizedDescription)"
-        }
-    }
+                return event
+            }
 
-    @MainActor
-    private func autoPlayMediaItem(_ item: MediaItem, season: Int? = nil, episode: Int? = nil) async {
-        selectedMediaItem = item
-        playingSeason = season
-        playingEpisode = episode
-        isFetchingStreams = true
-        hasFinishedScraping = false
-        scrapedLinks = []
-
-        withAnimation(.easeInOut(duration: 0.25)) {
-            isPreparingStream = true
-            let epTag = (season != nil && episode != nil) ? " (S\(season!) E\(episode!))" : ""
-            preparingStreamTitle = item.title + epTag
-            preparingStreamSubtitle = "Finding best media source…"
-        }
-
-        var lastAutoBatchTime: Date = .distantPast
-        do {
-            let links = try await AggregatorService().fetchBestLinks(
-                tmdbID: item.id,
-                imdbID: item.resolvedIMDbID ?? item.imdbID,
-                type: item.type,
-                title: item.title,
-                year: item.releaseYear,
-                season: season,
-                episode: episode,
-                onBatch: { partialLinks in
-                    let now = Date()
-                    guard now.timeIntervalSince(lastAutoBatchTime) >= 0.35 else { return }
-                    lastAutoBatchTime = now
-                    Task { @MainActor in
-                        self.scrapedLinks = partialLinks
-                    }
+            if let chars = event.charactersIgnoringModifiers, !chars.isEmpty,
+               !event.modifierFlags.contains(.command), !event.modifierFlags.contains(.control) {
+                switch chars {
+                case "1":
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { currentTab = .home }
+                    return nil
+                case "2":
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { currentTab = .discover }
+                    return nil
+                case "3":
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { currentTab = .movies }
+                    return nil
+                case "4":
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { currentTab = .series }
+                    return nil
+                case "5":
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { currentTab = .watchlist }
+                    return nil
+                case "6":
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { currentTab = .downloads }
+                    return nil
+                case "7":
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { currentTab = .settings }
+                    return nil
+                default:
+                    break
                 }
-            )
-            scrapedLinks = links
-            isFetchingStreams = false
-            hasFinishedScraping = true
-
-            guard !links.isEmpty else {
-                withAnimation(.easeInOut(duration: 0.25)) {
-                    self.isPreparingStream = false
-                }
-                self.errorMessage = "No playable media sources found for this title. You can check installed add-ons or try selecting sources manually."
-                return
             }
 
-            await autoPlayTopLink()
-        } catch {
-            isFetchingStreams = false
-            hasFinishedScraping = true
-            withAnimation(.easeInOut(duration: 0.25)) {
-                self.isPreparingStream = false
-            }
-            self.errorMessage = "Unable to find media sources: \(error.localizedDescription)"
+            return event
         }
-    }
-
-    @MainActor
-    private func autoPlayTopLink() async {
-        guard !scrapedLinks.isEmpty else {
-            isFetchingStreams = false
-            withAnimation(.easeInOut(duration: 0.25)) {
-                self.isPreparingStream = false
-            }
-            errorMessage = "No media sources available."
-            return
-        }
-        isFetchingStreams = true
-
-        guard let bestLink = AggregatedLink.selectBestStream(
-            from: scrapedLinks,
-            targetTitle: selectedMediaItem?.title,
-            targetYear: selectedMediaItem?.releaseYear
-        ) ?? scrapedLinks.first else {
-            isFetchingStreams = false
-            withAnimation(.easeInOut(duration: 0.25)) {
-                self.isPreparingStream = false
-            }
-            errorMessage = "No working media source found."
-            return
-        }
-
-        withAnimation(.easeInOut(duration: 0.2)) {
-            self.preparingStreamSubtitle = "Buffering \(bestLink.resolutionBadge) media stream..."
-        }
-
-        do {
-            let (url, resolvedLink) = try await AggregatorService().resolveStreamURLWithFallback(startingLink: bestLink, allLinks: scrapedLinks)
-            isFetchingStreams = false
-            print("Successfully resolved stream via fallback: \(resolvedLink.title)")
-
-            self.selectedStreamURL = url
-            withAnimation(.easeInOut(duration: 0.3)) {
-                self.showPlayer = true
-                self.isPreparingStream = false
-                self.detailMediaItem = nil
-            }
-        } catch {
-            isFetchingStreams = false
-            withAnimation(.easeInOut(duration: 0.25)) {
-                self.isPreparingStream = false
-            }
-            self.errorMessage = "Failed to resolve stream: \(error.localizedDescription)"
-        }
-    }
-
-    @MainActor
-    private func playStream(link: AggregatedLink) async {
-        isFetchingStreams = true
-        withAnimation(.easeInOut(duration: 0.25)) {
-            self.isPreparingStream = true
-            self.preparingStreamTitle = selectedMediaItem?.title ?? "Media Stream"
-            self.preparingStreamSubtitle = "Buffering \(link.resolutionBadge) media stream..."
-        }
-        do {
-            let (url, _) = try await AggregatorService().resolveStreamURLWithFallback(startingLink: link, allLinks: scrapedLinks)
-            isFetchingStreams = false
-
-            self.selectedStreamURL = url
-            withAnimation(.easeInOut(duration: 0.3)) {
-                self.showPlayer = true
-                self.isPreparingStream = false
-                self.detailMediaItem = nil
-            }
-        } catch {
-            isFetchingStreams = false
-            withAnimation(.easeInOut(duration: 0.25)) {
-                self.isPreparingStream = false
-            }
-            errorMessage = "Failed to resolve stream: \(error.localizedDescription)"
-        }
-    }
-
-    @MainActor
-    private func playDirectLink(_ linkString: String) async {
-        guard let directCandidate = URL(string: linkString), directCandidate.scheme == "http" || directCandidate.scheme == "https" else {
-            errorMessage = "Invalid video stream URL: \(linkString)"
-            return
-        }
-
-        // Direct media links (e.g. MP4, MKV, M3U8, demo streams) can be played directly
-        let ext = directCandidate.pathExtension.lowercased()
-        if ["mp4", "mkv", "m3u8", "mov", "webm", "ts"].contains(ext) || linkString.contains("commondatastorage.googleapis.com") || linkString.contains("googlevideo.com") {
-            self.selectedStreamURL = directCandidate
-            self.showPlayer = true
-            return
-        }
-
-        isFetchingStreams = true
-        withAnimation(.easeInOut(duration: 0.25)) {
-            self.isPreparingStream = true
-            self.preparingStreamTitle = "Direct Stream"
-            self.preparingStreamSubtitle = "Unrestricting & buffering..."
-        }
-        do {
-            let rd = RealDebridService()
-            let resolved = try await rd.unrestrict(urlString: linkString)
-            isFetchingStreams = false
-
-            self.selectedStreamURL = resolved
-            withAnimation(.easeInOut(duration: 0.3)) {
-                self.showPlayer = true
-                self.isPreparingStream = false
-            }
-        } catch {
-            isFetchingStreams = false
-            withAnimation(.easeInOut(duration: 0.25)) {
-                self.isPreparingStream = false
-            }
-            errorMessage = "Failed to unrestrict link: \(error.localizedDescription)"
-        }
+        #endif
     }
 }
 
-// MARK: - Stream Selection Sheet
+// MARK: - Pro Cinema Source Inspector (Clean High-Volume Stream Picker)
 struct StreamSelectionSheet: View {
     let mediaItem: MediaItem?
     @Binding var links: [AggregatedLink]
@@ -805,41 +709,143 @@ struct StreamSelectionSheet: View {
     var onAutoPlayBest: () -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @State private var selectedFilter: String = "All"
+    @ObservedObject private var bandwidthEngine = BandwidthEngine.shared
+    @State private var selectedFilter: SourceFilter = .all
+    @State private var selectedSort: SourceSort = .smartRank
+    @State private var searchText: String = ""
+    @State private var didApplySmartSpeedFilter: Bool = false
 
-    var filteredLinks: [AggregatedLink] {
-        var base = links
+    enum SourceFilter: String, CaseIterable, Identifiable {
+        case all = "All"
+        case fitsSpeed = "Fits My Speed"
+        case uhd = "4K UHD"
+        case fhd = "1080p FHD"
+        case hd = "720p HD"
+        case instant = "Instant"
+        case dv = "Dolby Vision"
+        case hdr = "HDR"
+        case surround = "Atmos / 5.1"
+
+        var id: String { rawValue }
+    }
+
+    private var runtimeEstimate: Double {
+        mediaItem?.estimatedRuntimeSeconds ?? 7080.0
+    }
+
+    private var evalMap: [String: StreamBandwidthEvaluation] {
+        BandwidthEngine.evaluateBatch(
+            links: baseLinks,
+            bandwidthMbps: bandwidthEngine.effectiveBandwidthMbps,
+            isDebridMode: Config.isDebridMode,
+            runtimeSecs: runtimeEstimate,
+            targetTitle: mediaItem?.title,
+            targetYear: mediaItem?.releaseYear
+        )
+    }
+
+    enum SourceSort: String, CaseIterable, Identifiable {
+        case smartRank = "Smart Rank"
+        case seeds = "Most Seeders"
+        case sizeDesc = "Highest Bitrate"
+        case sizeAsc = "Smallest / Fastest"
+
+        var id: String { rawValue }
+    }
+
+    private var baseLinks: [AggregatedLink] {
         if Config.showOnlyCachedResults {
-            base = base.filter { $0.isCached }
+            let cached = links.filter { $0.isCached }
+            return cached.isEmpty ? links : cached
         }
+        return links
+    }
 
-        switch selectedFilter {
-        case "4K": return base.filter { $0.quality == "4K" }
-        case "FHD": return base.filter { $0.quality == "FHD" }
-        case "Cached": return base.filter { $0.isCached }
-        case "HDR/DV": return base.filter { $0.hdrTag != nil }
-        default: return base
+    private func count(for filter: SourceFilter) -> Int {
+        switch filter {
+        case .all: return baseLinks.count
+        case .fitsSpeed:
+            let map = evalMap
+            return baseLinks.filter { (map[$0.id]?.fit ?? .comfortable) <= .comfortable }.count
+        case .uhd: return baseLinks.filter { $0.quality == "4K" }.count
+        case .fhd: return baseLinks.filter { $0.quality == "FHD" }.count
+        case .hd: return baseLinks.filter { $0.quality == "HD" }.count
+        case .instant: return baseLinks.filter { $0.isCached }.count
+        case .dv: return baseLinks.filter { ($0.hdrTag ?? "").uppercased().contains("DV") }.count
+        case .hdr: return baseLinks.filter { $0.hdrTag != nil }.count
+        case .surround: return baseLinks.filter { $0.audioTag != nil }.count
         }
     }
 
-    private func sourceTitle(for link: AggregatedLink, index: Int) -> String {
-        let base = mediaItem?.title ?? "Source"
-        return "\(base) #\(index)"
+    var filteredLinks: [AggregatedLink] {
+        let map = evalMap
+        var list: [AggregatedLink]
+        switch selectedFilter {
+        case .all: list = baseLinks
+        case .fitsSpeed: list = baseLinks.filter { (map[$0.id]?.fit ?? .comfortable) <= .comfortable }
+        case .uhd: list = baseLinks.filter { $0.quality == "4K" }
+        case .fhd: list = baseLinks.filter { $0.quality == "FHD" }
+        case .hd: list = baseLinks.filter { $0.quality == "HD" }
+        case .instant: list = baseLinks.filter { $0.isCached }
+        case .dv: list = baseLinks.filter { ($0.hdrTag ?? "").uppercased().contains("DV") }
+        case .hdr: list = baseLinks.filter { $0.hdrTag != nil }
+        case .surround: list = baseLinks.filter { $0.audioTag != nil }
+        }
+
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !q.isEmpty {
+            list = list.filter { link in
+                let hay = "\(link.cleanDisplayTitle) \(link.resolutionBadge) \(link.hdrTag ?? "") \(link.audioTag ?? "") \(link.codecTag ?? "") \(link.source) \(link.sizeString ?? "")".lowercased()
+                return hay.contains(q)
+            }
+        }
+
+        switch selectedSort {
+        case .smartRank:
+            return list
+        case .seeds:
+            return list.sorted { ($0.seeds ?? 0) > ($1.seeds ?? 0) }
+        case .sizeDesc:
+            return list.sorted { ($0.sizeInGigabytes ?? 0) > ($1.sizeInGigabytes ?? 0) }
+        case .sizeAsc:
+            return list.sorted { ($0.sizeInGigabytes ?? 9999) < ($1.sizeInGigabytes ?? 9999) }
+        }
     }
 
     var body: some View {
-        NavigationView {
+        VStack(spacing: 0) {
+            // Single-column macOS Sheet Header (replaces 2-column NavigationView split!)
+            HStack {
+                Text(mediaItem != nil ? "\(mediaItem!.title) · Sources" : "Cinema Sources")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.85))
+                    .lineLimit(1)
+                Spacer()
+                Button("Close") { dismiss() }
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(.white.opacity(0.8))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(Color.white.opacity(0.08))
+                    .clipShape(Capsule())
+                    .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            .background(Color.white.opacity(0.03))
+            Divider().background(Color.white.opacity(0.08))
+
             VStack(spacing: 0) {
                 if links.isEmpty && (isLoading || !hasFinished) {
                     VStack(spacing: 16) {
                         Spacer()
                         ProgressView()
-                            .scaleEffect(1.4)
+                            .scaleEffect(1.3)
                             .tint(.white)
-                        Text("Finding media sources…")
-                            .font(.system(size: 15, weight: .semibold))
+                        Text("Discovering Cinema Sources…")
+                            .font(.custom("Baskerville", size: 22))
                             .foregroundColor(.white)
-                        Text(mediaItem != nil ? "Searching media providers for \(mediaItem!.title)…" : "Searching media providers…")
+                        Text(mediaItem != nil ? "Querying active add-ons for \(mediaItem!.title)…" : "Querying active add-ons…")
                             .font(.system(size: 12))
                             .foregroundColor(.white.opacity(0.5))
                             .multilineTextAlignment(.center)
@@ -856,93 +862,90 @@ struct StreamSelectionSheet: View {
                         Text("No Sources Available")
                             .font(.custom("Baskerville", size: 24))
                             .foregroundColor(.white)
-                        Text(StremioAddonManager.shared.installedAddons.isEmpty ? "No active stream add-ons installed. Install a community add-on in Settings > Add-ons to resolve streams." : "None of your installed add-ons returned playable sources for this title.")
-                            .font(.custom("Helvetica", size: 13))
+                        Text(StremioAddonManager.shared.installedAddons.isEmpty ? "No external stream add-ons installed yet. Add Stremio manifest URLs in Settings > Add-ons." : "None of your active add-ons returned playable sources for this title.")
+                            .font(.system(size: 13))
                             .foregroundColor(.gray)
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 32)
 
-                        if StremioAddonManager.shared.installedAddons.isEmpty {
-                            Button("Manage Add-ons in Settings") {
-                                dismiss()
-                                NotificationCenter.default.post(name: NSNotification.Name("OpenProfileSettings"), object: nil)
-                            }
-                            .font(.custom("Helvetica", size: 13).weight(.semibold))
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 8)
-                            .background(SoftTone.mist.color.opacity(0.18))
-                            .foregroundColor(SoftTone.mist.color)
-                            .clipShape(Capsule())
-                            .overlay(Capsule().stroke(SoftTone.mist.color.opacity(0.35), lineWidth: 0.8))
-                            .buttonStyle(.plain)
-                            .padding(.top, 6)
+                        Button("Manage Add-ons in Settings") {
+                            dismiss()
+                            NotificationCenter.default.post(name: NSNotification.Name("OpenProfileSettings"), object: nil)
                         }
+                        .font(.system(size: 13, weight: .semibold))
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 8)
+                        .background(SoftTone.mist.color.opacity(0.18))
+                        .foregroundColor(SoftTone.mist.color)
+                        .clipShape(Capsule())
+                        .overlay(Capsule().stroke(SoftTone.mist.color.opacity(0.35), lineWidth: 0.8))
+                        .buttonStyle(.plain)
+                        .padding(.top, 6)
                         Spacer()
                     }
                 } else {
                     VStack(alignment: .leading, spacing: 12) {
-
-                        // Quick Action Header Bar
-                        HStack {
+                        // Top Header + One-Click Best Pick Pills
+                        HStack(spacing: 10) {
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 8) {
-                                    Text("\(filteredLinks.count) Media Sources Found")
-                                        .font(.headline.weight(.semibold))
+                                    Text("\(filteredLinks.count) Sources")
+                                        .font(.custom("Baskerville-Bold", size: 20))
                                         .foregroundColor(.white)
                                     if isLoading || !hasFinished {
-                                        ProgressView()
-                                            .scaleEffect(0.65)
-                                            .tint(.white.opacity(0.8))
+                                        HStack(spacing: 5) {
+                                            ProgressView().controlSize(.mini).tint(.white.opacity(0.8))
+                                            Text("Streaming more…")
+                                                .font(.system(size: 11, weight: .medium))
+                                                .foregroundColor(.white.opacity(0.55))
+                                        }
+                                    } else {
+                                        let tuning = bandwidthEngine.currentMpvTuning(runtimeSecs: runtimeEstimate)
+                                        let capLabel = tuning.recommendedMaxGB > 0 ? String(format: " · ≤ %.1f GB ideal", tuning.recommendedMaxGB) : ""
+                                        Text("of \(links.count) · Oriented for \(Int(bandwidthEngine.effectiveBandwidthMbps)) Mbps\(capLabel)")
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundColor(SoftTone.sage.color.opacity(0.85))
                                     }
-                                }
-
-                                if isLoading || !hasFinished {
-                                    Text("Scanning additional providers...")
-                                        .font(.caption.weight(.medium))
-                                        .foregroundColor(.white.opacity(0.6))
-                                } else if Config.showOnlyCachedResults {
-                                    Text("Instant streams only")
-                                        .font(.caption.weight(.medium))
-                                        .foregroundColor(SoftTone.sage.color)
                                 }
                             }
 
                             Spacer()
 
-                            // Best UHD Button
-                            if let bestUHD = links.first(where: { $0.quality == "4K" && (!Config.showOnlyCachedResults || $0.isCached) }) {
+                            let currentEval = evalMap
+                            if let bestUHD = baseLinks.first(where: { $0.quality == "4K" && (currentEval[$0.id]?.fit ?? .comfortable) <= .comfortable })
+                                ?? baseLinks.first(where: { $0.quality == "4K" }) {
                                 Button(action: { onSelect(bestUHD) }) {
                                     HStack(spacing: 5) {
                                         Image(systemName: "sparkles")
-                                        Text("Best UHD")
+                                        Text("Best 4K")
                                     }
                                     .font(.caption.weight(.semibold))
                                     .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
+                                    .padding(.vertical, 6.5)
                                     .background(SoftTone.sand.color.opacity(0.18))
                                     .foregroundColor(SoftTone.sand.color)
                                     .clipShape(Capsule())
                                     .overlay(Capsule().stroke(SoftTone.sand.color.opacity(0.35), lineWidth: 0.8))
                                 }
-                                .buttonStyle(PlainButtonStyle())
+                                .buttonStyle(.plain)
                             }
 
-                            // Best FHD Button
-                            if let bestFHD = links.first(where: { $0.quality == "FHD" && (!Config.showOnlyCachedResults || $0.isCached) }) {
+                            if let bestFHD = baseLinks.first(where: { $0.quality == "FHD" && (currentEval[$0.id]?.fit ?? .comfortable) <= .comfortable })
+                                ?? baseLinks.first(where: { $0.quality == "FHD" }) {
                                 Button(action: { onSelect(bestFHD) }) {
                                     HStack(spacing: 5) {
                                         Image(systemName: "play.circle.fill")
-                                        Text("Best FHD")
+                                        Text("Best 1080p")
                                     }
                                     .font(.caption.weight(.semibold))
                                     .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
+                                    .padding(.vertical, 6.5)
                                     .background(SoftTone.mist.color.opacity(0.18))
                                     .foregroundColor(SoftTone.mist.color)
                                     .clipShape(Capsule())
                                     .overlay(Capsule().stroke(SoftTone.mist.color.opacity(0.35), lineWidth: 0.8))
                                 }
-                                .buttonStyle(PlainButtonStyle())
+                                .buttonStyle(.plain)
                             }
 
                             Button(action: onAutoPlayBest) {
@@ -950,87 +953,238 @@ struct StreamSelectionSheet: View {
                                     Image(systemName: "bolt.fill")
                                     Text("Auto Play")
                                 }
-                                .font(.system(size: 11, weight: .semibold))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(SoftTone.sage.color.opacity(0.18))
-                                .foregroundColor(SoftTone.sage.color)
+                                .font(.system(size: 11.5, weight: .bold))
+                                .padding(.horizontal, 13)
+                                .padding(.vertical, 6.5)
+                                .background(Color.white)
+                                .foregroundColor(.black)
                                 .clipShape(Capsule())
-                                .overlay(Capsule().stroke(SoftTone.sage.color.opacity(0.35), lineWidth: 0.8))
                             }
-                            .buttonStyle(PlainButtonStyle())
+                            .buttonStyle(.plain)
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.top, 12)
+                        .padding(.horizontal, 18)
+                        .padding(.top, 14)
 
-                        // Filter Chips Bar
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 10) {
-                                FilterChip(title: "All (\(links.count))", isSelected: selectedFilter == "All") {
-                                    selectedFilter = "All"
-                                }
-                                FilterChip(title: "4K UHD (\(links.filter { $0.quality == "4K" }.count))", isSelected: selectedFilter == "4K") {
-                                    selectedFilter = "4K"
-                                }
-                                FilterChip(title: "1080p FHD (\(links.filter { $0.quality == "FHD" }.count))", isSelected: selectedFilter == "FHD") {
-                                    selectedFilter = "FHD"
-                                }
-                                FilterChip(title: "Instant (\(links.filter { $0.isCached }.count))", isSelected: selectedFilter == "Cached") {
-                                    selectedFilter = "Cached"
-                                }
-                                FilterChip(title: "HDR & DV (\(links.filter { $0.hdrTag != nil }.count))", isSelected: selectedFilter == "HDR/DV") {
-                                    selectedFilter = "HDR/DV"
-                                }
-                            }
-                            .padding(.horizontal, 16)
-                        }
-
-                        ScrollView {
-                            LazyVStack(spacing: 8) {
-                                ForEach(Array(filteredLinks.enumerated()), id: \.element.id) { index, link in
-                                    Button(action: { onSelect(link) }) {
-                                        HStack(spacing: 14) {
-                                            VStack(alignment: .leading, spacing: 5) {
-                                                HStack(spacing: 8) {
-                                                    Text(sourceTitle(for: link, index: index + 1))
-                                                        .font(.system(size: 13, weight: .bold))
-                                                        .foregroundColor(.white)
-                                                        .lineLimit(1)
-                                                    StreamAttributeRow(link: link)
-                                                }
-                                            }
-
-                                            Spacer()
-
-                                            Image(systemName: "play.fill")
-                                                .font(.system(size: 11, weight: .bold))
-                                                .foregroundColor(.white.opacity(0.85))
-                                                .frame(width: 30, height: 30)
-                                                .background(Color.white.opacity(0.08))
-                                                .clipShape(Circle())
-                                        }
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 10)
-                                        .background(Color.white.opacity(0.04))
-                                        .cornerRadius(12)
+                        // Search & Sort Control Row
+                        HStack(spacing: 10) {
+                            HStack(spacing: 7) {
+                                Image(systemName: "magnifyingglass")
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(.white.opacity(0.45))
+                                TextField("Filter by codec, HDR, Atmos, remux, provider…", text: $searchText)
+                                    .textFieldStyle(.plain)
+                                    .font(.system(size: 12))
+                                    .foregroundColor(.white)
+                                if !searchText.isEmpty {
+                                    Button(action: { searchText = "" }) {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.system(size: 12))
+                                            .foregroundColor(.white.opacity(0.45))
                                     }
                                     .buttonStyle(.plain)
                                 }
                             }
-                            .padding(.horizontal, 16)
-                            .padding(.bottom, 16)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(Color.white.opacity(0.06))
+                            .clipShape(Capsule())
+                            .overlay(Capsule().stroke(Color.white.opacity(0.10), lineWidth: 0.8))
+
+                            Menu {
+                                ForEach(SourceSort.allCases) { sort in
+                                    Button(action: { selectedSort = sort }) {
+                                        HStack {
+                                            Text(sort.rawValue)
+                                            if selectedSort == sort {
+                                                Image(systemName: "checkmark")
+                                            }
+                                        }
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "arrow.up.arrow.down")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                    Text(selectedSort.rawValue)
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                }
+                                .foregroundColor(.white.opacity(0.85))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(Color.white.opacity(0.07))
+                                .clipShape(Capsule())
+                                .overlay(Capsule().stroke(Color.white.opacity(0.12), lineWidth: 0.8))
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                        }
+                        .padding(.horizontal, 18)
+
+                        // Attribute Filter Chips
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(SourceFilter.allCases) { filter in
+                                    let c = count(for: filter)
+                                    if filter == .all || c > 0 {
+                                        FilterChip(
+                                            title: "\(filter.rawValue) (\(c))",
+                                            isSelected: selectedFilter == filter
+                                        ) {
+                                            withAnimation(.easeInOut(duration: 0.16)) {
+                                                selectedFilter = filter
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 18)
+                        }
+
+                        // Sleek Scannable Stream List
+                        let evaluations = evalMap
+                        ScrollView {
+                            LazyVStack(spacing: 7) {
+                                ForEach(Array(filteredLinks.enumerated()), id: \.element.id) { index, link in
+                                    SourceStreamRow(index: index + 1, link: link, evaluation: evaluations[link.id]) {
+                                        onSelect(link)
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 18)
+                            .padding(.bottom, 18)
                         }
                     }
                 }
             }
-            .navigationTitle(mediaItem != nil ? "\(mediaItem!.title) • Sources" : "Media Sources")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") { dismiss() }
-                }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(red: 0.08, green: 0.08, blue: 0.11))
+        .preferredColorScheme(.dark)
+        .onAppear {
+            applySmartSpeedDefaultIfNeeded()
+            Task { await BandwidthEngine.shared.ensureFreshMeasurement(maxAgeSeconds: 240.0) }
+        }
+        .onChange(of: links.count) { _ in
+            applySmartSpeedDefaultIfNeeded()
+        }
+    }
+
+    private func applySmartSpeedDefaultIfNeeded() {
+        guard !didApplySmartSpeedFilter, !links.isEmpty else { return }
+        if bandwidthEngine.adaptiveOrientationEnabled && bandwidthEngine.effectiveBandwidthMbps <= 55.0 {
+            if count(for: .fitsSpeed) > 0 {
+                selectedFilter = .fitsSpeed
             }
         }
-        .preferredColorScheme(.dark)
+        didApplySmartSpeedFilter = true
+    }
+}
+
+private struct SourceStreamRow: View {
+    let index: Int
+    let link: AggregatedLink
+    var evaluation: StreamBandwidthEvaluation? = nil
+    var onTap: () -> Void
+    @State private var isHovered: Bool = false
+
+    private var qualityAccent: Color {
+        switch link.quality {
+        case "4K": return SoftTone.sand.color
+        case "FHD": return SoftTone.mist.color
+        case "HD": return SoftTone.sage.color
+        default: return Color.white.opacity(0.6)
+        }
+    }
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(spacing: 14) {
+                // Crisp Resolution Column
+                VStack(spacing: 2) {
+                    Text(link.resolutionBadge)
+                        .font(.system(size: 12, weight: .black, design: .rounded))
+                        .foregroundColor(qualityAccent)
+                    if let codec = link.codecTag {
+                        Text(codec)
+                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.45))
+                    }
+                }
+                .frame(width: 54)
+                .padding(.vertical, 6)
+                .background(qualityAccent.opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                // Clean Title + Structured Attribute Pills
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(link.cleanDisplayTitle)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.94))
+                        .lineLimit(1)
+
+                    HStack(spacing: 6) {
+                        if link.isCached {
+                            SoftBadge(text: "Instant", tone: .sage)
+                        }
+                        if let hdr = link.hdrTag {
+                            SoftBadge(text: hdr, tone: .sand)
+                        }
+                        if let audio = link.audioTag {
+                            SoftBadge(text: audio, tone: .lavender)
+                        }
+                        if let size = link.sizeString {
+                            SoftBadge(text: size, tone: .neutral)
+                        }
+                        if let eval = evaluation {
+                            SoftBadge(text: "\(eval.formattedMbps) · \(eval.fit.badgeLabel)", tone: eval.fit.tone)
+                        }
+                        if let seeds = link.seeds, seeds > 0 {
+                            HStack(spacing: 3) {
+                                Image(systemName: "person.2.fill")
+                                    .font(.system(size: 8.5))
+                                Text("\(seeds)")
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            }
+                            .foregroundColor(seeds >= 30 ? SoftTone.sage.color : .white.opacity(0.55))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2.5)
+                            .background(Color.white.opacity(0.05))
+                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        }
+
+                        Text(link.source)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundColor(.white.opacity(0.42))
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                // Play Indicator
+                Image(systemName: "play.fill")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(isHovered ? .black : .white.opacity(0.85))
+                    .frame(width: 32, height: 32)
+                    .background(isHovered ? Color.white : Color.white.opacity(0.08))
+                    .clipShape(Circle())
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(isHovered ? Color.white.opacity(0.09) : Color.white.opacity(0.035))
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(isHovered ? Color.white.opacity(0.24) : Color.white.opacity(0.06), lineWidth: 0.9)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.14)) {
+                isHovered = hovering
+            }
+        }
     }
 }
 
@@ -1050,83 +1204,6 @@ struct FilterChip: View {
                 .clipShape(Capsule())
         }
         .buttonStyle(PlainButtonStyle())
-    }
-}
-
-// MARK: - Stream Preparing Overlay (Minimalist Pastel Feedback)
-struct StreamPreparingOverlay: View {
-    let title: String
-    let subtitle: String
-    var onCancel: () -> Void
-
-    var body: some View {
-        ZStack {
-            // Ambient soft backdrop blur over the film window
-            Color.black.opacity(0.65)
-                .ignoresSafeArea()
-
-            VStack(spacing: 20) {
-                // Elegant pastel circular loader
-                ZStack {
-                    Circle()
-                        .fill(SoftTone.mist.color.opacity(0.12))
-                        .frame(width: 68, height: 68)
-                        .overlay(
-                            Circle()
-                                .stroke(SoftTone.mist.color.opacity(0.25), lineWidth: 1.5)
-                        )
-
-                    ProgressView()
-                        .scaleEffect(1.25)
-                        .tint(SoftTone.mist.color)
-                }
-
-                VStack(spacing: 6) {
-                    Text("Opening Stream…")
-                        .font(.custom("Baskerville", size: 22))
-                        .foregroundColor(.white)
-                        .tracking(0.4)
-
-                    Text(title)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.95))
-                        .lineLimit(1)
-                        .multilineTextAlignment(.center)
-
-                    Text(subtitle)
-                        .font(.system(size: 12, weight: .regular))
-                        .foregroundColor(SoftTone.mist.color.opacity(0.85))
-                        .lineLimit(1)
-                        .multilineTextAlignment(.center)
-                }
-                .padding(.horizontal, 16)
-
-                Button(action: onCancel) {
-                    Text("Cancel")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(.white.opacity(0.6))
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 6)
-                        .background(Color.white.opacity(0.06))
-                        .clipShape(Capsule())
-                        .overlay(Capsule().stroke(Color.white.opacity(0.12), lineWidth: 0.8))
-                }
-                .buttonStyle(PlainButtonStyle())
-                .padding(.top, 2)
-            }
-            .padding(.horizontal, 32)
-            .padding(.vertical, 28)
-            .background(
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .fill(Color(red: 0.11, green: 0.11, blue: 0.13).opacity(0.94))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 22, style: .continuous)
-                            .stroke(Color.white.opacity(0.12), lineWidth: 0.8)
-                    )
-                    .shadow(color: Color.black.opacity(0.6), radius: 30, x: 0, y: 14)
-            )
-            .frame(maxWidth: 380)
-        }
     }
 }
 
@@ -1188,7 +1265,6 @@ class ContentViewModel: ObservableObject {
     private var searchTask: Task<Void, Never>? = nil
 
     init() {
-        // Observe LiveCatalogService updates
         LiveCatalogService.shared.$catalogs
             .receive(on: DispatchQueue.main)
             .sink { [weak self] cats in
@@ -1200,7 +1276,6 @@ class ContentViewModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .assign(to: &$featuredHeroItems)
 
-        // As-you-type search with 300ms debounce
         $searchQuery
             .dropFirst()
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -1239,21 +1314,19 @@ class ContentViewModel: ObservableObject {
     }
 
     func fetchContent() {
-        isLoading = true
+        let hasCached = liveCatalogs.contains(where: { !$0.items.isEmpty })
+        isLoading = !hasCached
         errorMessage = nil
 
         Task {
-            // 1. Fetch Real-Debrid User Status for active profile
-            if Config.realDebridApiKey.isEmpty {
-                self.realDebridUser = nil
-            } else if let user = try? await realDebridService.fetchUser() {
-                self.realDebridUser = user
-            } else {
-                self.realDebridUser = nil
-            }
+            async let userFetch: RealDebridUser? = {
+                guard !Config.realDebridApiKey.isEmpty else { return nil }
+                return try? await realDebridService.fetchUser()
+            }()
+            async let catalogSync: Void = LiveCatalogService.shared.syncAllCatalogs()
 
-            // 2. Sync all Live Catalogs in parallel from live endpoints
-            await LiveCatalogService.shared.syncAllCatalogs()
+            let (user, _) = await (userFetch, catalogSync)
+            self.realDebridUser = user
             self.isLoading = false
         }
     }
@@ -1299,79 +1372,85 @@ class ContentViewModel: ObservableObject {
     }
 }
 
-// MARK: - Header Navigation Tab Pill (Exact 34pt height, centered text, shining hover)
+// MARK: - Sliding Glass Header Navigation Tab Pill
 private struct HeaderNavTabPill: View {
     let tab: ContentView.MainNavigationTab
     let isSelected: Bool
+    let namespace: Namespace.ID
+    let accentColor: Color
     let action: () -> Void
     @State private var isHovered: Bool = false
-    
+
     var body: some View {
         Button(action: action) {
             Text(tab.rawValue)
-                .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
-                .foregroundColor(isSelected ? .white : (isHovered ? .white : .white.opacity(0.55)))
-                .padding(.horizontal, 14)
-                .frame(height: 34)
+                .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                .foregroundColor(isSelected ? .white : (isHovered ? .white : .white.opacity(0.58)))
+                .padding(.horizontal, 13)
+                .frame(height: 30)
                 .background(
-                    Capsule()
-                        .fill(
-                            isSelected
-                                ? Color.white.opacity(0.12)
-                                : (isHovered ? Color.white.opacity(0.06) : Color.clear)
-                        )
-                )
-                .overlay(
-                    Capsule()
-                        .stroke(
-                            isSelected
-                                ? Color.white.opacity(0.35)
-                                : (isHovered ? Color.white.opacity(0.30) : Color.clear),
-                            lineWidth: 1
-                        )
-                        .shadow(
-                            color: Color.white.opacity(isHovered ? 0.25 : (isSelected ? 0.12 : 0)),
-                            radius: isHovered ? 6 : (isSelected ? 3 : 0)
-                        )
+                    ZStack {
+                        if isSelected {
+                            Capsule()
+                                .fill(Color.white.opacity(0.14))
+                                .overlay(
+                                    Capsule()
+                                        .stroke(
+                                            LinearGradient(
+                                                colors: [Color.white.opacity(0.38), accentColor.opacity(0.35)],
+                                                startPoint: .topLeading,
+                                                endPoint: .bottomTrailing
+                                            ),
+                                            lineWidth: 0.9
+                                        )
+                                )
+                                .matchedGeometryEffect(id: "activeNavPill", in: namespace)
+                        } else if isHovered {
+                            Capsule()
+                                .fill(Color.white.opacity(0.06))
+                        }
+                    }
                 )
                 .contentShape(Capsule())
         }
         .buttonStyle(PlainButtonStyle())
-        .animation(.easeInOut(duration: 0.18), value: isHovered)
-        .animation(.easeInOut(duration: 0.2), value: isSelected)
+        .animation(.easeInOut(duration: 0.16), value: isHovered)
         .onHover { hovering in
             isHovered = hovering
         }
     }
 }
 
-// MARK: - Header Patreon Pill (Exact 34pt height, centered text & icon, rose glow hover)
+// MARK: - Compact Patreon Heart Pill (Zero Header Crowding, Warm Rose Glow)
 private struct HeaderPatreonPill: View {
     @State private var isHovered: Bool = false
-    
+
     var body: some View {
         Button(action: {
             if let url = URL(string: "https://www.patreon.com/cw/infage") {
                 NSWorkspace.shared.open(url)
             }
         }) {
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 Image(systemName: "heart.fill")
-                    .font(.system(size: 10, weight: .bold))
+                    .font(.system(size: 10.5, weight: .bold))
                     .foregroundColor(Color(red: 0.92, green: 0.65, blue: 0.72))
-                Text("Support on Patreon")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(Color(white: 0.90))
+                if isHovered {
+                    Text("Support")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(Color(white: 0.92))
+                        .transition(.opacity)
+                }
             }
-            .padding(.horizontal, 12)
-            .frame(height: 34)
-            .background(Color(red: 0.88, green: 0.68, blue: 0.72).opacity(isHovered ? 0.20 : 0.12))
+            .padding(.horizontal, isHovered ? 11 : 0)
+            .frame(minWidth: 34, minHeight: 34, maxHeight: 34)
+            .background(Color(red: 0.88, green: 0.68, blue: 0.72).opacity(isHovered ? 0.22 : 0.12))
             .clipShape(Capsule())
             .overlay(
                 Capsule()
                     .stroke(
                         Color(red: 0.92, green: 0.65, blue: 0.72).opacity(isHovered ? 0.55 : 0.25),
-                        lineWidth: 1.0
+                        lineWidth: 0.9
                     )
                     .shadow(
                         color: Color(red: 0.92, green: 0.65, blue: 0.72).opacity(isHovered ? 0.35 : 0),
@@ -1381,10 +1460,10 @@ private struct HeaderPatreonPill: View {
             .contentShape(Capsule())
         }
         .buttonStyle(PlainButtonStyle())
-        .animation(.easeInOut(duration: 0.18), value: isHovered)
+        .animation(.spring(response: 0.28, dampingFraction: 0.78), value: isHovered)
         .onHover { hovering in
             isHovered = hovering
         }
-        .help("Support our projects on Patreon (https://www.patreon.com/cw/infage)")
+        .help("Support Somnius on Patreon (https://www.patreon.com/cw/infage)")
     }
 }

@@ -26,7 +26,21 @@ class ThemeManager: ObservableObject {
     
     @AppStorage("enableExternalAudioInjection") var enableExternalAudioInjection: Bool = true
     @AppStorage("preferredAudioLanguage") var preferredAudioLanguage: String = "tr"
-    @AppStorage("enablePALSpeedupCorrection") var enablePALSpeedupCorrection: Bool = true
+    @AppStorage("enablePALSpeedupCorrection_v2") var enablePALSpeedupCorrection: Bool = false
+    @AppStorage("enableAmbientCinemaAura") var enableAmbientAura: Bool = true {
+        didSet {
+            objectWillChange.send()
+        }
+    }
+
+    var ambientAuraIntensity: Double {
+        guard enableAmbientAura else { return 0.0 }
+        switch currentTheme {
+        case .oled: return 0.10
+        case .current: return 0.24
+        case .navyBlue: return 0.28
+        }
+    }
     
     init() {
         if let matched = AppTheme.allCases.first(where: { $0.rawValue == storedThemeName }) {

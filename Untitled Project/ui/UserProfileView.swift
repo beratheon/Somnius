@@ -1,11 +1,20 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 struct UserProfileView: View {
     @ObservedObject var viewModel: ContentViewModel
     @StateObject private var watchlistManager = WatchlistManager.shared
     @ObservedObject private var liveCatalogService = LiveCatalogService.shared
+    @ObservedObject private var livingCatalogEngine = LivingCatalogEngine.shared
+    @ObservedObject private var letterboxdEngine = LetterboxdImportEngine.shared
+    @ObservedObject private var themeManager = ThemeManager.shared
+    @ObservedObject private var bandwidthEngine = BandwidthEngine.shared
     @Environment(\.dismiss) private var dismiss
+
+    @State private var draggingCatalogID: String? = nil
+    @State private var letterboxdUsernameInput: String = LetterboxdImportEngine.shared.profile?.username ?? ""
+    @State private var isDropTargetedLetterboxd: Bool = false
 
     @State private var selectedCategory: SettingsCategory = .player
     @State private var inputKey: String = Config.realDebridApiKey
@@ -35,7 +44,7 @@ struct UserProfileView: View {
 
     @AppStorage("enableExternalAudioInjection") var enableExternalAudioInjection: Bool = true
     @AppStorage("preferredAudioLanguage") var preferredAudioLanguage: String = "tr"
-    @AppStorage("enablePALSpeedupCorrection") var enablePALSpeedupCorrection: Bool = true
+    @AppStorage("enablePALSpeedupCorrection_v2") var enablePALSpeedupCorrection: Bool = false
 
     @ObservedObject private var addonManager = StremioAddonManager.shared
     @State private var newAddonUrlInput: String = ""
@@ -375,6 +384,40 @@ struct UserProfileView: View {
                     .shiningRise()
                 }
             }
+
+            // Adaptive Ambient Cinema Aura Toggle
+            HStack(spacing: 14) {
+                ZStack {
+                    Circle()
+                        .fill(SoftTone.lavender.color.opacity(0.16))
+                        .frame(width: 40, height: 40)
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(SoftTone.lavender.color)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Ambient Cinema Aura")
+                        .font(.subheadline.bold())
+                        .foregroundColor(.white)
+                    Text("Dynamically bathes the Somnius interface in subtle atmospheric color extracted from the featured film's backdrop.")
+                        .font(.caption)
+                        .foregroundColor(.white.opacity(0.6))
+                }
+
+                Spacer()
+
+                Toggle("", isOn: $themeManager.enableAmbientAura)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+            }
+            .padding(16)
+            .background(Color.white.opacity(0.04))
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(Color.white.opacity(0.10), lineWidth: 1)
+            )
         }
     }
 
@@ -405,6 +448,122 @@ struct UserProfileView: View {
     // MARK: - 1. Setup & Engine View
     private var setupModeView: some View {
         VStack(alignment: .leading, spacing: 16) {
+            // Rust Adaptive Bandwidth Orientation Engine Card
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 12) {
+                    ZStack {
+                        Circle()
+                            .fill(SoftTone.sage.color.opacity(0.16))
+                            .frame(width: 40, height: 40)
+                        Image(systemName: "gauge.with.dots.needle.67percent")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundColor(SoftTone.sage.color)
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 8) {
+                            Text("Rust Adaptive Bandwidth Engine")
+                                .font(.subheadline.bold())
+                                .foregroundColor(.white)
+                            Text(bandwidthEngine.isRustEngineActive ? "RUST NATIVE" : "ENGINE ACTIVE")
+                                .font(.system(size: 9, weight: .black, design: .monospaced))
+                                .foregroundColor(SoftTone.sage.color)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(SoftTone.sage.color.opacity(0.16))
+                                .clipShape(Capsule())
+                        }
+                        Text("Automatically orients stream ranking, codec preference (HEVC/x265), and libmpv buffer sizes to your exact internet speed.")
+                            .font(.caption)
+                            .foregroundColor(.white.opacity(0.58))
+                    }
+
+                    Spacer()
+
+                    Button(action: {
+                        Task { await bandwidthEngine.measureBandwidth() }
+                    }) {
+                        HStack(spacing: 5) {
+                            if bandwidthEngine.isMeasuring {
+                                ProgressView().controlSize(.mini).tint(.black)
+                                Text("Measuring…")
+                            } else {
+                                Image(systemName: "bolt.horizontal.fill")
+                                Text("Speed Test")
+                            }
+                        }
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 7)
+                        .background(Color.white)
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(bandwidthEngine.isMeasuring)
+                }
+
+                // Quick Line Speed Presets (24 Mbps -> 1 Gbps Fiber)
+                HStack(spacing: 8) {
+                    ForEach([24.0, 50.0, 100.0, 500.0, 1000.0], id: \.self) { preset in
+                        let isSelected = Int(bandwidthEngine.effectiveBandwidthMbps.rounded()) == Int(preset)
+                        Button(action: {
+                            bandwidthEngine.autoDetectBandwidth = false
+                            bandwidthEngine.configuredBandwidthMbps = preset
+                        }) {
+                            Text(preset >= 1000 ? "1 Gbps" : "\(Int(preset)) Mbps")
+                                .font(.system(size: 11.5, weight: isSelected ? .bold : .medium, design: .monospaced))
+                                .foregroundColor(isSelected ? .black : .white.opacity(0.8))
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 6)
+                                .background(isSelected ? SoftTone.sage.color : Color.white.opacity(0.07))
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Spacer()
+
+                    Text("\(Int(bandwidthEngine.effectiveBandwidthMbps)) Mbps")
+                        .font(.system(size: 14, weight: .bold, design: .monospaced))
+                        .foregroundColor(SoftTone.sage.color)
+                }
+
+                Slider(value: Binding(
+                    get: { max(6.0, min(1000.0, bandwidthEngine.effectiveBandwidthMbps)) },
+                    set: {
+                        bandwidthEngine.autoDetectBandwidth = false
+                        bandwidthEngine.configuredBandwidthMbps = $0.rounded()
+                    }
+                ), in: 6...1000, step: 2)
+                .tint(SoftTone.sage.color)
+
+                let tuning = bandwidthEngine.currentMpvTuning()
+                HStack(spacing: 14) {
+                    Toggle("Adaptive Orientation", isOn: $bandwidthEngine.adaptiveOrientationEnabled)
+                        .toggleStyle(.switch)
+                        .font(.caption.bold())
+                    Toggle("Auto-Detect on Launch", isOn: $bandwidthEngine.autoDetectBandwidth)
+                        .toggleStyle(.switch)
+                        .font(.caption.bold())
+                    Spacer()
+                    Text(
+                        tuning.recommendedMaxGB > 0
+                            ? String(format: "Usable %.0f Mbps · Ideal ≤ %.1f GB · Buf %d KiB", tuning.usableMbps, tuning.recommendedMaxGB, tuning.streamBufferKB)
+                            : String(format: "Usable %.0f Mbps · Unlimited 4K Remux · Buf %d KiB", tuning.usableMbps, tuning.streamBufferKB)
+                    )
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.55))
+                }
+            }
+            .padding(16)
+            .background(Color.white.opacity(0.04))
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(SoftTone.sage.color.opacity(0.28), lineWidth: 1)
+            )
+
             HStack(spacing: 16) {
                 // Classic Option
                 Button(action: {
@@ -1325,14 +1484,60 @@ struct UserProfileView: View {
             .cornerRadius(12)
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.08), lineWidth: 1))
 
-            // Add Custom Manifest URL
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Install Custom Add-on Manifest URL")
-                    .font(.subheadline.bold())
-                    .foregroundColor(.white)
+            // Add Custom Manifest URL or Batch Bundle
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Install External Add-on Manifest URL (or Bundle)")
+                        .font(.subheadline.bold())
+                        .foregroundColor(.white)
+                    Spacer()
+                    Button(action: {
+                        if let clip = NSPasteboard.general.string(forType: .string), !clip.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            addonInstallError = nil
+                            Task {
+                                let res = await addonManager.importAddonsBundle(rawInput: clip)
+                                if res.installed.isEmpty, let fail = res.failed.first {
+                                    addonInstallError = fail.reason
+                                }
+                            }
+                        }
+                    }) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "doc.on.clipboard")
+                            Text("Import Clipboard")
+                        }
+                        .font(.caption.bold())
+                        .foregroundColor(SoftTone.mist.color)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(SoftTone.mist.color.opacity(0.14))
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    if !addonManager.installedAddons.isEmpty {
+                        Button(action: {
+                            let json = addonManager.exportAddonsBundleJSON()
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(json, forType: .string)
+                        }) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "square.and.arrow.up")
+                                Text("Export Bundle")
+                            }
+                            .font(.caption.bold())
+                            .foregroundColor(.white.opacity(0.75))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.white.opacity(0.08))
+                            .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
 
                 HStack(spacing: 10) {
-                    TextField("Enter manifest URL (e.g. https://.../manifest.json)", text: $newAddonUrlInput)
+                    TextField("Enter manifest URL (https:// or stremio://.../manifest.json)", text: $newAddonUrlInput)
                         .textFieldStyle(PlainTextFieldStyle())
                         .font(.system(size: 13, design: .monospaced))
                         .padding(10)
@@ -1341,14 +1546,15 @@ struct UserProfileView: View {
                         .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.12), lineWidth: 1))
 
                     Button(action: {
-                        guard !newAddonUrlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                        let raw = newAddonUrlInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !raw.isEmpty else { return }
                         addonInstallError = nil
                         Task {
-                            do {
-                                _ = try await addonManager.installAddon(rawUrl: newAddonUrlInput)
+                            let res = await addonManager.importAddonsBundle(rawInput: raw)
+                            if !res.installed.isEmpty {
                                 newAddonUrlInput = ""
-                            } catch {
-                                addonInstallError = error.localizedDescription
+                            } else if let fail = res.failed.first {
+                                addonInstallError = fail.reason
                             }
                         }
                     }) {
@@ -1390,6 +1596,23 @@ struct UserProfileView: View {
                         .font(.subheadline.bold())
                         .foregroundColor(.white)
                     Spacer()
+                    if !addonManager.installedAddons.isEmpty {
+                        Button(action: {
+                            Task { await addonManager.checkAllAddonHealth() }
+                        }) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "waveform.path.ecg")
+                                Text("Check Health")
+                            }
+                            .font(.caption.bold())
+                            .foregroundColor(SoftTone.sage.color)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(SoftTone.sage.color.opacity(0.14))
+                            .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
 
                 if addonManager.installedAddons.isEmpty {
@@ -1528,9 +1751,12 @@ struct UserProfileView: View {
         }
     }
 
-    // MARK: - 6. Catalogs Management View (Add, Remove, Toggle, Import, Export)
+    // MARK: - 6. Catalogs Management View (Letterboxd Auto-Sync, Living Top 3, Drag-to-Reorder, Add, Delete)
     private var catalogsManagementView: some View {
         VStack(alignment: .leading, spacing: 16) {
+            // Letterboxd Personalization & Live Auto-Sync Card
+            letterboxdPersonalizationCard
+
             // Quick Studio Launchers: Letterboxd & TMDB, Category Mixer, Gemini AI
             HStack(spacing: 12) {
                 // 1. Curated Vault
@@ -1678,6 +1904,44 @@ struct UserProfileView: View {
                 .buttonStyle(PlainButtonStyle())
 
                 Button(action: {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
+                        liveCatalogService.smartSortCatalogs()
+                    }
+                }) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "wand.and.stars")
+                        Text("Smart Sort")
+                    }
+                    .font(.caption.bold())
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(SoftTone.lavender.color.opacity(0.16))
+                    .foregroundColor(SoftTone.lavender.color)
+                    .cornerRadius(8)
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(SoftTone.lavender.color.opacity(0.32), lineWidth: 0.8))
+                }
+                .buttonStyle(PlainButtonStyle())
+                .help("Order: Top 3 Living Auto Lists → Your Custom Catalogs → Defaults")
+
+                if liveCatalogService.hasDeletedAutoCatalogs {
+                    Button(action: {
+                        liveCatalogService.restoreAutoPersonalizedCatalogs()
+                    }) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "sparkles")
+                            Text("Restore Auto 3")
+                        }
+                        .font(.caption.bold())
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(SoftTone.sage.color.opacity(0.16))
+                        .foregroundColor(SoftTone.sage.color)
+                        .cornerRadius(8)
+                    }
+                    .buttonStyle(PlainButtonStyle())
+                }
+
+                Button(action: {
                     liveCatalogService.resetToDefaults()
                 }) {
                     HStack(spacing: 5) {
@@ -1694,6 +1958,29 @@ struct UserProfileView: View {
                 .buttonStyle(PlainButtonStyle())
 
                 Spacer()
+
+                Button(action: {
+                    Task {
+                        await livingCatalogEngine.shuffleAndRefresh()
+                    }
+                }) {
+                    HStack(spacing: 5) {
+                        if livingCatalogEngine.isRefreshing {
+                            ProgressView().controlSize(.mini).scaleEffect(0.75)
+                        } else {
+                            Image(systemName: "sparkles")
+                        }
+                        Text("Refresh Auto 3")
+                    }
+                    .font(.caption.bold())
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(SoftTone.sage.color.opacity(0.18))
+                    .foregroundColor(SoftTone.sage.color)
+                    .cornerRadius(8)
+                }
+                .buttonStyle(PlainButtonStyle())
+                .disabled(livingCatalogEngine.isRefreshing)
 
                 Button(action: {
                     Task {
@@ -1715,27 +2002,71 @@ struct UserProfileView: View {
                 .disabled(liveCatalogService.isSyncing)
             }
 
-            Text("Manage, reorder, or delete custom discovery catalogs. Catalogs toggled off will not be shown on the home discovery feed.")
+            Text("Drag any catalog row to reorder your Home feed (rows 1–3 are your Living Auto-Personalized Lists, followed by your custom catalogs and all built-in defaults).")
                 .font(.caption)
                 .foregroundColor(.gray)
 
-            // Catalogs List
+            // Draggable Catalogs List
             VStack(spacing: 8) {
-                ForEach(liveCatalogService.catalogs) { catalog in
-                    HStack(spacing: 12) {
-                        Image(systemName: catalog.type == "series" ? "tv" : "film")
-                            .foregroundColor(SoftTone.lavender.color)
-                            .frame(width: 20)
+                ForEach(Array(liveCatalogService.catalogs.enumerated()), id: \.element.id) { idx, catalog in
+                    let isDefault = liveCatalogService.isBuiltInDefault(catalog)
+                    let isDragging = draggingCatalogID == catalog.id
+
+                    HStack(spacing: 10) {
+                        // Drag Handle + Live Row Index
+                        HStack(spacing: 6) {
+                            Image(systemName: "line.3.horizontal")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(.white.opacity(0.4))
+                            Text("#\(idx + 1)")
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .foregroundColor(idx < 3 && catalog.isAutoPersonalized ? SoftTone.sage.color : .white.opacity(0.45))
+                                .frame(width: 24, alignment: .leading)
+                        }
+
+                        Image(systemName: catalog.isAutoPersonalized ? "sparkles" : (catalog.type == "series" ? "tv" : "film"))
+                            .foregroundColor(catalog.isAutoPersonalized ? SoftTone.sage.color : (isDefault ? SoftTone.mist.color : SoftTone.lavender.color))
+                            .frame(width: 18)
 
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(catalog.name)
-                                .font(.subheadline.bold())
-                                .foregroundColor(.white)
+                            HStack(spacing: 7) {
+                                Text(catalog.name)
+                                    .font(.subheadline.bold())
+                                    .foregroundColor(.white)
+                                    .lineLimit(1)
+
+                                if catalog.isAutoPersonalized {
+                                    Text("AUTO LIVE")
+                                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                        .foregroundColor(SoftTone.sage.color)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(SoftTone.sage.color.opacity(0.14))
+                                        .clipShape(Capsule())
+                                } else if !isDefault {
+                                    Text("CUSTOM")
+                                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                        .foregroundColor(SoftTone.lavender.color)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(SoftTone.lavender.color.opacity(0.14))
+                                        .clipShape(Capsule())
+                                } else {
+                                    Text("DEFAULT")
+                                        .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                                        .foregroundColor(.white.opacity(0.45))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.white.opacity(0.06))
+                                        .clipShape(Capsule())
+                                }
+                            }
 
                             HStack(spacing: 8) {
-                                Text(catalog.category)
+                                Text(catalog.subtitle ?? catalog.category)
                                     .font(.caption2)
                                     .foregroundColor(.gray)
+                                    .lineLimit(1)
                                 Text("•")
                                     .font(.caption2)
                                     .foregroundColor(.gray)
@@ -1746,6 +2077,39 @@ struct UserProfileView: View {
                         }
 
                         Spacer()
+
+                        // Quick Precision Up / Down Buttons (Complementing Drag & Drop)
+                        HStack(spacing: 3) {
+                            Button(action: {
+                                withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                    liveCatalogService.moveCatalog(id: catalog.id, offset: -1)
+                                }
+                            }) {
+                                Image(systemName: "chevron.up")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                    .foregroundColor(idx > 0 ? .white.opacity(0.65) : .white.opacity(0.18))
+                                    .frame(width: 22, height: 22)
+                                    .background(Color.white.opacity(0.05))
+                                    .clipShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(idx == 0)
+
+                            Button(action: {
+                                withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                    liveCatalogService.moveCatalog(id: catalog.id, offset: 1)
+                                }
+                            }) {
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                    .foregroundColor(idx < liveCatalogService.catalogs.count - 1 ? .white.opacity(0.65) : .white.opacity(0.18))
+                                    .frame(width: 22, height: 22)
+                                    .background(Color.white.opacity(0.05))
+                                    .clipShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(idx >= liveCatalogService.catalogs.count - 1)
+                        }
 
                         // Toggle active state
                         Toggle("", isOn: Binding(
@@ -1772,10 +2136,250 @@ struct UserProfileView: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
-                    .background(Color.white.opacity(0.04))
-                    .cornerRadius(10)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(isDragging ? SoftTone.sage.color.opacity(0.14) : (catalog.isAutoPersonalized ? SoftTone.sage.color.opacity(0.055) : Color.white.opacity(0.04)))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .stroke(isDragging ? SoftTone.sage.color.opacity(0.6) : (catalog.isAutoPersonalized ? SoftTone.sage.color.opacity(0.22) : Color.white.opacity(0.06)), lineWidth: 1)
+                    )
+                    .opacity(isDragging ? 0.82 : 1.0)
+                    .onDrag {
+                        self.draggingCatalogID = catalog.id
+                        return NSItemProvider(object: catalog.id as NSString)
+                    }
+                    .onDrop(
+                        of: [UTType.text],
+                        delegate: CatalogReorderDropDelegate(
+                            targetCatalogID: catalog.id,
+                            draggingCatalogID: $draggingCatalogID,
+                            service: liveCatalogService
+                        )
+                    )
                 }
             }
+        }
+    }
+
+    // MARK: - Letterboxd Live Username Sync & CSV/ZIP Import Card
+    private var letterboxdPersonalizationCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                HStack(spacing: 4) {
+                    Circle().fill(Color(red: 1.0, green: 0.50, blue: 0.0)).frame(width: 8, height: 8)
+                    Circle().fill(Color(red: 0.0, green: 0.88, blue: 0.33)).frame(width: 8, height: 8)
+                    Circle().fill(Color(red: 0.25, green: 0.74, blue: 0.96)).frame(width: 8, height: 8)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Letterboxd Personalization & Auto-Sync")
+                        .font(.subheadline.bold())
+                        .foregroundColor(.white)
+                    Text("Enter your Letterboxd username once — Somnius pulls fresh ratings, diary & watchlist every app start to tune your Cinema DNA and Top 3 Living Lists.")
+                        .font(.caption2)
+                        .foregroundColor(.white.opacity(0.55))
+                }
+
+                Spacer()
+
+                if let lb = letterboxdEngine.profile {
+                    HStack(spacing: 6) {
+                        Circle().fill(SoftTone.sage.color).frame(width: 6, height: 6)
+                        Text(lb.username != nil ? "@\(lb.username!) · \(lb.totalLogged) films" : "\(lb.totalLogged) films")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundColor(SoftTone.sage.color)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(SoftTone.sage.color.opacity(0.14))
+                    .clipShape(Capsule())
+                }
+            }
+
+            HStack(spacing: 10) {
+                HStack(spacing: 6) {
+                    Text("letterboxd.com/")
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.4))
+                    TextField("username", text: $letterboxdUsernameInput)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12.5, weight: .medium, design: .monospaced))
+                        .foregroundColor(.white)
+                        .onSubmit {
+                            Task { await letterboxdEngine.syncUsername(letterboxdUsernameInput) }
+                        }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.white.opacity(0.06))
+                .cornerRadius(8)
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.12), lineWidth: 0.8))
+
+                Button(action: {
+                    Task { await letterboxdEngine.syncUsername(letterboxdUsernameInput) }
+                }) {
+                    HStack(spacing: 6) {
+                        if letterboxdEngine.isImporting {
+                            ProgressView().controlSize(.mini).tint(.black)
+                        } else {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                        }
+                        Text(letterboxdEngine.profile?.username != nil ? "Sync Now" : "Connect")
+                    }
+                    .font(.caption.bold())
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(letterboxdUsernameInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Color.white.opacity(0.3) : Color.white)
+                    .cornerRadius(8)
+                }
+                .buttonStyle(.plain)
+                .disabled(letterboxdEngine.isImporting || letterboxdUsernameInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                Button(action: {
+                    letterboxdEngine.presentFileImporterAndImport()
+                }) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "doc.badge.arrow.up")
+                        Text("Import .zip / Folder")
+                    }
+                    .font(.caption.bold())
+                    .foregroundColor(.white.opacity(0.82))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.white.opacity(0.08))
+                    .cornerRadius(8)
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.14), lineWidth: 0.8))
+                }
+                .buttonStyle(.plain)
+                .disabled(letterboxdEngine.isImporting)
+                .help("Select your Letterboxd export .zip, Safari-extracted folder, or .csv files")
+
+                if letterboxdEngine.isConnected {
+                    Button(action: {
+                        Task {
+                            await letterboxdEngine.syncLibraryToSomnius(maxWatchlistBatch: 65, maxWatchedBatch: 65)
+                        }
+                    }) {
+                        HStack(spacing: 5) {
+                            if letterboxdEngine.isSyncingLibrary {
+                                ProgressView().controlSize(.mini).scaleEffect(0.75)
+                            } else {
+                                Image(systemName: "checkmark.seal.fill")
+                            }
+                            Text(letterboxdEngine.isSyncingLibrary ? "Syncing…" : "Sync Watched & List")
+                        }
+                        .font(.caption.bold())
+                        .foregroundColor(SoftTone.sage.color)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 8)
+                        .background(SoftTone.sage.color.opacity(0.14))
+                        .cornerRadius(8)
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(SoftTone.sage.color.opacity(0.32), lineWidth: 0.8))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(letterboxdEngine.isSyncingLibrary)
+                    .help("Push your Letterboxd Watched films & Watchlist directly into Somnius")
+
+                    Button(action: {
+                        letterboxdEngine.clearImport()
+                        letterboxdUsernameInput = ""
+                    }) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(.white.opacity(0.6))
+                            .frame(width: 28, height: 28)
+                            .background(Color.white.opacity(0.07))
+                            .clipShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Disconnect Letterboxd")
+                }
+            }
+
+            if let lb = letterboxdEngine.profile, lb.needsOneTimeFullArchiveBackfill, let total = lb.remoteReportedTotalFilms {
+                HStack(spacing: 10) {
+                    Image(systemName: "tray.and.arrow.down.fill")
+                        .font(.system(size: 13))
+                        .foregroundColor(SoftTone.sand.color)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Load all \(total) films permanently (1-time archive)")
+                            .font(.system(size: 11.5, weight: .bold))
+                            .foregroundColor(SoftTone.sand.color)
+                        Text("Letterboxd limits public pages to your recent \(lb.totalLogged) films. Export your official .zip once (3 sec) and drop it here — username auto-sync keeps every new log updated every launch after.")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.white.opacity(0.62))
+                    }
+                    Spacer()
+                    Button("1. Export ↗") {
+                        NSWorkspace.shared.open(LetterboxdImportEngine.officialExportURL)
+                    }
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(SoftTone.sand.color)
+                    .clipShape(Capsule())
+                    .buttonStyle(.plain)
+
+                    Button("2. Select .zip") {
+                        letterboxdEngine.presentFileImporterAndImport()
+                    }
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.white.opacity(0.12))
+                    .clipShape(Capsule())
+                    .buttonStyle(.plain)
+                }
+                .padding(11)
+                .background(SoftTone.sand.color.opacity(0.10))
+                .cornerRadius(9)
+                .overlay(RoundedRectangle(cornerRadius: 9).stroke(SoftTone.sand.color.opacity(0.28), lineWidth: 0.8))
+            }
+
+            if let msg = letterboxdEngine.statusMessage {
+                Text(msg)
+                    .font(.caption)
+                    .foregroundColor(letterboxdEngine.statusIsError ? SoftTone.rose.color : SoftTone.sage.color)
+            } else if let lb = letterboxdEngine.profile {
+                let dec = lb.dominantDecade.map { " · Peak \($0)s" } ?? ""
+                let avg = lb.averageStarRating.map { String(format: " · Avg %.1f★", $0) } ?? ""
+                let totalNote = lb.remoteReportedTotalFilms.map { $0 > lb.totalLogged ? " of \($0)" : "" } ?? ""
+                Text("Synced \(lb.totalLogged)\(totalNote) logged · \(lb.ratedCount) rated · \(lb.fiveStarCount) 4.5–5★ · \(lb.likedCount) likes · \(lb.watchlistCount) watchlist\(avg)\(dec) · Auto-syncs every launch")
+                    .font(.caption2)
+                    .foregroundColor(.white.opacity(0.52))
+            }
+        }
+        .padding(16)
+        .background(
+            LinearGradient(
+                colors: [
+                    isDropTargetedLetterboxd ? SoftTone.sand.color.opacity(0.18) : SoftTone.sage.color.opacity(0.08),
+                    Color.white.opacity(0.03)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        )
+        .cornerRadius(12)
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(isDropTargetedLetterboxd ? SoftTone.sand.color.opacity(0.75) : SoftTone.sage.color.opacity(0.24), lineWidth: isDropTargetedLetterboxd ? 1.5 : 1)
+        )
+        .onDrop(of: [UTType.fileURL], isTargeted: $isDropTargetedLetterboxd) { providers in
+            LetterboxdImportEngine.extractDroppedFileURLs(from: providers) { urls in
+                guard !urls.isEmpty else { return }
+                Task {
+                    await letterboxdEngine.importFromFileURLs(urls)
+                    if let syncedUser = letterboxdEngine.profile?.username, !syncedUser.isEmpty {
+                        letterboxdUsernameInput = syncedUser
+                    }
+                }
+            }
+            return true
         }
     }
 
@@ -1969,15 +2573,10 @@ struct UserProfileView: View {
                         ForEach(watchlistManager.watchlist) { item in
                             ZStack(alignment: .topTrailing) {
                                 VStack(alignment: .leading, spacing: 6) {
-                                    if let poster = item.posterUrl {
-                                        AsyncImage(url: poster) { img in
-                                            img.resizable().aspectRatio(contentMode: .fill)
-                                        } placeholder: {
-                                            Rectangle().fill(Color.white.opacity(0.1))
-                                        }
+                                    UniversalPosterImage(item: item, maxPixel: 300)
+                                        .aspectRatio(2/3, contentMode: .fill)
                                         .frame(height: 180)
                                         .clipShape(RoundedRectangle(cornerRadius: 8))
-                                    }
                                 }
                                 .help(item.title)
                                 .onTapGesture {
@@ -2782,5 +3381,28 @@ struct AddonSettingsModalView: View {
         .frame(width: 580, height: 420)
         .background(Color(red: 0.08, green: 0.08, blue: 0.09))
         .preferredColorScheme(.dark)
+    }
+}
+
+// MARK: - Live Drag-and-Drop Reorder Delegate for Settings Catalogs
+private struct CatalogReorderDropDelegate: DropDelegate {
+    let targetCatalogID: String
+    @Binding var draggingCatalogID: String?
+    let service: LiveCatalogService
+
+    func dropEntered(info: DropInfo) {
+        guard let draggedID = draggingCatalogID, draggedID != targetCatalogID else { return }
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
+            service.moveCatalog(fromID: draggedID, toID: targetCatalogID)
+        }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        draggingCatalogID = nil
+        return true
     }
 }

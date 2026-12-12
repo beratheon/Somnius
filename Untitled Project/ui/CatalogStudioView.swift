@@ -608,7 +608,7 @@ struct CatalogStudioView: View {
                             HStack(spacing: 12) {
                                 ForEach(mixedResults) { item in
                                     VStack(alignment: .leading, spacing: 6) {
-                                        CachedImage(url: item.posterUrl, fallbackURL: item.posterURL, maxPixel: 300)
+                                        UniversalPosterImage(item: item, maxPixel: 300)
                                             .frame(width: 100, height: 150)
                                             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                                             .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.1), lineWidth: 0.8))
@@ -920,7 +920,7 @@ struct CatalogStudioView: View {
                         HStack(spacing: 12) {
                             ForEach(catalog.items) { item in
                                 VStack(alignment: .leading, spacing: 6) {
-                                    CachedImage(url: item.posterUrl, fallbackURL: item.posterURL, maxPixel: 300)
+                                    UniversalPosterImage(item: item, maxPixel: 300)
                                         .frame(width: 105, height: 155)
                                         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                                         .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.1), lineWidth: 0.8))
