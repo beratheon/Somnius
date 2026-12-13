@@ -372,13 +372,8 @@ public class MPVPlayerEngine: ObservableObject {
         mpv_set_option_string(handle, "demuxer-readahead-secs", "\(tuning.readaheadSecs)")
         mpv_set_option_string(handle, "stream-buffer-size", "\(tuning.streamBufferKB)KiB")
         mpv_set_option_string(handle, "network-timeout", "\(max(15, tuning.networkTimeoutSecs))")
-        // Fast First-Frame Demuxer, Instant Keyframe Seeking & Resilient Auto-Reconnect
-        mpv_set_option_string(handle, "demuxer-lavf-probesize", "1048576")
-        mpv_set_option_string(handle, "demuxer-lavf-analyzeduration", "1.5")
         mpv_set_option_string(handle, "demuxer-seekable-cache", "yes")
         mpv_set_option_string(handle, "hr-seek", "no")
-        mpv_set_option_string(handle, "vd-lavc-fast", "yes")
-        mpv_set_option_string(handle, "stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2,rw_timeout=18000000")
         mpv_set_option_string(handle, "keep-open", "yes")
         mpv_set_option_string(handle, "ytdl", "no")
         mpv_set_option_string(handle, "input-media-keys", "yes")
@@ -388,7 +383,7 @@ public class MPVPlayerEngine: ObservableObject {
         #if DEBUG
         mpv_request_log_messages(handle, "info")
         #else
-        mpv_request_log_messages(handle, "no")
+        mpv_request_log_messages(handle, "error")
         #endif
 
         let initStatus = mpv_initialize(handle)
@@ -534,7 +529,12 @@ public class MPVPlayerEngine: ObservableObject {
                     if let log = UnsafePointer<mpv_event_log_message>(OpaquePointer(event.data))?.pointee {
                         let prefix = String(cString: log.prefix)
                         let text = String(cString: log.text)
+                        if log.log_level.rawValue <= MPV_LOG_LEVEL_ERROR.rawValue {
+                            NSLog("[Somnius MPV ERROR][%@] %@", prefix, text.trimmingCharacters(in: .whitespacesAndNewlines))
+                        }
+                        #if DEBUG
                         print("🪵 [mpv:\(prefix)] \(text)", terminator: "")
+                        #endif
                     }
 
                 default:

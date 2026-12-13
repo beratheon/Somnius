@@ -2807,21 +2807,39 @@ struct PlayerView: View {
     private func switchToLink(_ link: AggregatedLink) {
         let savedTime = currentTime
         showToast("Resolving \(link.resolutionBadge)...")
-        withAnimation { showSourcesDrawer = false }
+        withAnimation {
+            showSourcesDrawer = false
+            showPlaybackErrorSheet = false
+            playbackError = nil
+        }
+        isAutoSwitching = true
+        autoFailoverAttempts = 0
+        stallSecondsCount = 0
 
         Task {
             do {
-                let (newURL, _) = try await aggregatorService.resolveStreamURLWithFallback(startingLink: link, allLinks: availableStreamLinks)
+                let runtimeSecs = self.mediaItem?.estimatedRuntimeSeconds ?? 7080.0
+                let (newURL, resolvedLink) = try await aggregatorService.resolveStreamURLWithFallback(
+                    startingLink: link,
+                    allLinks: availableStreamLinks,
+                    runtimeSecs: runtimeSecs
+                )
                 await MainActor.run {
-                    self.currentActiveLinkID = link.id
+                    self.currentActiveLinkID = resolvedLink.id
                     self.activeStreamURL = newURL
+                    self.stallSecondsCount = 0
+                    self.isBuffering = true
+                    self.playbackError = nil
                     self.isSkippingFakeStream = false
+                    self.isAutoSwitching = false
                     self.ksEngine.loadStream(url: newURL, startTime: savedTime)
                     self.ksEngine.play()
-                    self.showToast("Switched to \(link.resolutionBadge) at \(formatTime(savedTime))")
+                    self.showToast("Switched to \(resolvedLink.resolutionBadge) at \(formatTime(savedTime))")
                 }
             } catch {
                 await MainActor.run {
+                    self.isAutoSwitching = false
+                    self.isBuffering = false
                     self.showToast("Failed to switch source: \(error.localizedDescription)")
                 }
             }

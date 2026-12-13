@@ -611,21 +611,8 @@ class RealDebridService {
         let addResult = try JSONDecoder().decode(AddMagnetResponse.self, from: addData)
         let torrentID = addResult.id
 
-        // Select all files
-        guard let selectURL = URL(string: "\(baseURL)/torrents/selectFiles/\(torrentID)") else {
-            throw NSError(domain: "RealDebrid", code: 0, userInfo: [NSLocalizedDescriptionKey: "Invalid select files URL"])
-        }
-
-        var selectRequest = URLRequest(url: selectURL)
-        selectRequest.httpMethod = "POST"
-        selectRequest.timeoutInterval = 4.0
-        selectRequest.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        selectRequest.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        selectRequest.httpBody = "files=all".data(using: .utf8)
-
-        _ = try await Self.fastSession.data(for: selectRequest)
-
-        // Poll torrent status for links with video file matching (check immediately on attempt 0!)
+        // Poll torrent status: wait briefly through magnet_conversion, call selectFiles when waiting_files_selection,
+        // and unrestrict immediately once status == downloaded (cached).
         struct TorrentFileItem: Decodable {
             let id: Int
             let path: String
@@ -638,19 +625,33 @@ class RealDebridService {
             let links: [String]?
         }
 
-        guard let infoURL = URL(string: "\(baseURL)/torrents/info/\(torrentID)") else {
-            throw NSError(domain: "RealDebrid", code: 0, userInfo: [NSLocalizedDescriptionKey: "Invalid info URL"])
+        guard let selectURL = URL(string: "\(baseURL)/torrents/selectFiles/\(torrentID)"),
+              let infoURL = URL(string: "\(baseURL)/torrents/info/\(torrentID)") else {
+            throw NSError(domain: "RealDebrid", code: 0, userInfo: [NSLocalizedDescriptionKey: "Invalid RealDebrid torrent URL"])
         }
+
+        func sendSelectAllFiles() async {
+            var selectRequest = URLRequest(url: selectURL)
+            selectRequest.httpMethod = "POST"
+            selectRequest.timeoutInterval = 4.0
+            selectRequest.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            selectRequest.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            selectRequest.httpBody = "files=all".data(using: .utf8)
+            _ = try? await Self.fastSession.data(for: selectRequest)
+        }
+
+        await sendSelectAllFiles()
+        var didReselect = false
 
         let videoExtensions = [".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts", ".m2ts", ".webm", ".flv"]
 
-        for attempt in 0..<3 {
+        for attempt in 0..<6 {
             if attempt > 0 {
-                try await Task.sleep(nanoseconds: 200_000_000)
+                try await Task.sleep(nanoseconds: 250_000_000)
             }
 
             var infoRequest = URLRequest(url: infoURL)
-            infoRequest.timeoutInterval = 3.5
+            infoRequest.timeoutInterval = 4.0
             infoRequest.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
 
             if let (infoData, infoResp) = try? await Self.fastSession.data(for: infoRequest),
@@ -658,7 +659,18 @@ class RealDebridService {
                let info = try? JSONDecoder().decode(TorrentInfoResponse.self, from: infoData) {
 
                 let st = info.status.lowercased()
-                if st == "downloading" || st == "queued" || st == "magnet_conversion" || st == "error" || st == "dead" || st == "virus" || st == "magnet_error" {
+                if st == "magnet_conversion" {
+                    // Still parsing magnet metadata on RD — wait briefly instead of deleting!
+                    continue
+                }
+                if st == "waiting_files_selection" {
+                    if !didReselect {
+                        didReselect = true
+                        await sendSelectAllFiles()
+                    }
+                    continue
+                }
+                if st == "downloading" || st == "queued" || st == "error" || st == "dead" || st == "virus" || st == "magnet_error" {
                     deleteTorrentQuietly(id: torrentID)
                     throw NSError(domain: "RealDebrid", code: 409, userInfo: [NSLocalizedDescriptionKey: "Torrent is not cached in cloud (status: \(info.status))"])
                 }

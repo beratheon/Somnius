@@ -111,23 +111,81 @@ class AggregatorService {
         expectedYear: Int? = nil,
         runtimeSecs: Double = 7080.0
     ) -> [AggregatedLink] {
-        // 3. Deduplicate links by infoHash or URL
-        var seenHashes = Set<String>()
+        // 3. Smart Deduplication by infoHash/URL:
+        // NEVER let a fast P2P indexer (TorrentsDB) overwrite a cached Real-Debrid link (Torrentio [RD+] / Comet [RD⚡])!
+        var bestByHash: [String: AggregatedLink] = [:]
+        var hashOrder: [String] = []
         var seenURLs = Set<String>()
-        var uniqueLinks: [AggregatedLink] = []
+        var nonHashLinks: [AggregatedLink] = []
+
+        func shouldReplace(existing: AggregatedLink, with incoming: AggregatedLink) -> Bool {
+            let exHttp = existing.url?.scheme?.lowercased() == "http" || existing.url?.scheme?.lowercased() == "https"
+            let inHttp = incoming.url?.scheme?.lowercased() == "http" || incoming.url?.scheme?.lowercased() == "https"
+            if Config.isDebridMode {
+                if incoming.isCached != existing.isCached { return incoming.isCached }
+                if inHttp != exHttp { return inHttp }
+            }
+            if (incoming.seeds ?? 0) != (existing.seeds ?? 0) {
+                return (incoming.seeds ?? 0) > (existing.seeds ?? 0)
+            }
+            return incoming.score > existing.score
+        }
+
+        func mergeMetadata(winner: AggregatedLink, other: AggregatedLink) -> AggregatedLink {
+            let mergedSeeds = max(winner.seeds ?? 0, other.seeds ?? 0)
+            let mergedTrackers: [String]? = {
+                let combined = (winner.trackers ?? []) + (other.trackers ?? [])
+                if combined.isEmpty { return nil }
+                var seen = Set<String>()
+                return combined.filter { seen.insert($0).inserted }
+            }()
+            return AggregatedLink(
+                id: winner.id,
+                title: winner.title,
+                rawTitle: winner.rawTitle,
+                fileName: winner.fileName,
+                url: winner.url ?? other.url,
+                infoHash: winner.infoHash ?? other.infoHash,
+                quality: winner.quality,
+                resolutionBadge: winner.resolutionBadge,
+                hdrTag: winner.hdrTag ?? other.hdrTag,
+                audioTag: winner.audioTag ?? other.audioTag,
+                codecTag: winner.codecTag ?? other.codecTag,
+                source: winner.source,
+                score: max(winner.score, other.score),
+                isCached: winner.isCached || other.isCached,
+                isBestInCategory: winner.isBestInCategory,
+                sizeString: winner.sizeString ?? other.sizeString,
+                seeds: mergedSeeds > 0 ? mergedSeeds : nil,
+                fileIdx: winner.fileIdx ?? other.fileIdx,
+                trackers: mergedTrackers
+            )
+        }
 
         for link in links {
             if let hash = link.infoHash, !hash.isEmpty {
                 let cleanHash = hash.uppercased()
-                if seenHashes.contains(cleanHash) { continue }
-                seenHashes.insert(cleanHash)
+                if let existing = bestByHash[cleanHash] {
+                    if shouldReplace(existing: existing, with: link) {
+                        bestByHash[cleanHash] = mergeMetadata(winner: link, other: existing)
+                    } else {
+                        bestByHash[cleanHash] = mergeMetadata(winner: existing, other: link)
+                    }
+                } else {
+                    bestByHash[cleanHash] = link
+                    hashOrder.append(cleanHash)
+                }
             } else if let url = link.url {
                 let uStr = url.absoluteString
                 if seenURLs.contains(uStr) { continue }
                 seenURLs.insert(uStr)
+                nonHashLinks.append(link)
+            } else {
+                nonHashLinks.append(link)
             }
-            uniqueLinks.append(link)
         }
+
+        var uniqueLinks: [AggregatedLink] = hashOrder.compactMap { bestByHash[$0] } + nonHashLinks
 
         // 4. Filter based on setup mode: Classic vs Debrid
         if !Config.isDebridMode {
@@ -260,16 +318,17 @@ class AggregatorService {
     private func isPlayableDirectURL(_ url: URL) -> Bool {
         let str = url.absoluteString.lowercased()
         if str.contains("failed_access") ||
+           str.contains("access_denied") ||
            str.contains("error.mp4") ||
-           str.contains("invalid") ||
+           str.contains("invalid_") ||
+           str.contains("/invalid") ||
            str.contains("downloading") ||
            str.contains("download_failed") ||
            str.contains("/videos/download") ||
            str.contains("torrentio.strem.fun/videos") ||
            str.contains("torrentio.strem.fun/playback_error") ||
            str.contains("playback_error") ||
-           str.contains("stream_error") ||
-           str.contains("null") {
+           str.contains("stream_error") {
             return false
         }
         return true
@@ -310,42 +369,42 @@ class AggregatorService {
             }
         }
 
-        // 3. Local P2P Streaming Engine resolution (127.0.0.1:11470) for instant debridless playback
-        let isEngineReady = await ensureLocalTorrentEngineIsRunning()
-        if isEngineReady {
-            // Preserve Rust bandwidth-oriented swarm velocity order (startingLink first, then top velocity candidates!)
-            let p2pCandidates = candidates
-            for candidate in p2pCandidates {
-                var hashToResolve = candidate.infoHash
-                if (hashToResolve == nil || hashToResolve!.isEmpty), let u = candidate.url, u.scheme?.lowercased() == "magnet" {
-                    hashToResolve = extractInfoHash(from: u)
-                }
-
-                if let rawHash = hashToResolve, !rawHash.isEmpty {
-                    let infoHash = rawHash.lowercased()
-                    var allTrackers = candidate.trackers ?? []
-                    if let u = candidate.url, u.scheme?.lowercased() == "magnet" {
-                        allTrackers.append(contentsOf: extractTrackers(from: u))
-                    }
-                    allTrackers.append(contentsOf: Self.defaultTrackers)
-                    var seen = Set<String>()
-                    let uniqueTrackers = allTrackers.filter { seen.insert($0).inserted }
-
-                    // ZERO-WAIT HIT: If this exact torrent was already pre-warmed on Detail open,
-                    // DO NOT wipe its peers/buffered header with /removeAll — jump straight to playback!
-                    let chosenFileIdx: Int
-                    if Self.activePrewarmedHash == infoHash {
-                        chosenFileIdx = candidate.fileIdx ?? Self.activePrewarmedFileIdx ?? 0
-                        print("⚡️ [AggregatorService] 0ms P2P warm-swarm reuse for \(infoHash.prefix(10))!")
-                    } else {
-                        await Self.stopAllTorrentMissions()
-                        chosenFileIdx = await preWarmTorrentEngine(infoHash: infoHash, requestedFileIdx: candidate.fileIdx, trackers: uniqueTrackers)
-                        Self.activePrewarmedHash = infoHash
-                        Self.activePrewarmedFileIdx = chosenFileIdx
+        // 3. Local P2P Streaming Engine resolution (127.0.0.1:11470) — ONLY in debridless mode!
+        // Never silently dump a Debrid user onto an unready local P2P port when Debrid fails.
+        if !Config.isDebridMode || key.isEmpty {
+            let isEngineReady = await ensureLocalTorrentEngineIsRunning()
+            if isEngineReady {
+                let p2pCandidates = candidates
+                for candidate in p2pCandidates {
+                    var hashToResolve = candidate.infoHash
+                    if (hashToResolve == nil || hashToResolve!.isEmpty), let u = candidate.url, u.scheme?.lowercased() == "magnet" {
+                        hashToResolve = extractInfoHash(from: u)
                     }
 
-                    if let localStreamURL = buildLocalStreamURL(infoHash: infoHash, fileIdx: chosenFileIdx, trackers: uniqueTrackers) {
-                        return (localStreamURL, candidate)
+                    if let rawHash = hashToResolve, !rawHash.isEmpty {
+                        let infoHash = rawHash.lowercased()
+                        var allTrackers = candidate.trackers ?? []
+                        if let u = candidate.url, u.scheme?.lowercased() == "magnet" {
+                            allTrackers.append(contentsOf: extractTrackers(from: u))
+                        }
+                        allTrackers.append(contentsOf: Self.defaultTrackers)
+                        var seen = Set<String>()
+                        let uniqueTrackers = Array(allTrackers.filter { seen.insert($0).inserted }.prefix(14))
+
+                        let chosenFileIdx: Int
+                        if Self.activePrewarmedHash == infoHash {
+                            chosenFileIdx = candidate.fileIdx ?? Self.activePrewarmedFileIdx ?? 0
+                            print("⚡️ [AggregatorService] 0ms P2P warm-swarm reuse for \(infoHash.prefix(10))!")
+                        } else {
+                            await Self.stopAllTorrentMissions()
+                            chosenFileIdx = await preWarmTorrentEngine(infoHash: infoHash, requestedFileIdx: candidate.fileIdx, trackers: uniqueTrackers)
+                            Self.activePrewarmedHash = infoHash
+                            Self.activePrewarmedFileIdx = chosenFileIdx
+                        }
+
+                        if let localStreamURL = buildLocalStreamURL(infoHash: infoHash, fileIdx: chosenFileIdx, trackers: uniqueTrackers) {
+                            return (localStreamURL, candidate)
+                        }
                     }
                 }
             }
@@ -410,72 +469,97 @@ class AggregatorService {
         }
     }
 
+    /// Resolves add-on proxy redirects (Torrentio / Comet / MediaFusion) hop-by-hop AND probes the final CDN URL
+    /// with a guaranteed `Range: bytes=0-1023` header so we NEVER download more than 1 KB and ALWAYS verify
+    /// HTTP 200/206 real video bytes (> 5 MB) before handing the URL to libmpv.
     private func resolveHttpRedirect(url: URL) async -> URL? {
-        if let host = url.host?.lowercased(),
-           host == "127.0.0.1" || host == "localhost" || host.contains("download.real-debrid.com") {
+        if let host = url.host?.lowercased(), host == "127.0.0.1" || host == "localhost" {
             return url
         }
 
-        final class RedirectDetector: NSObject, URLSessionTaskDelegate {
-            var finalURL: URL?
+        final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
+            var nextLocation: URL?
             func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-                self.finalURL = request.url
+                self.nextLocation = request.url
                 completionHandler(nil)
             }
         }
 
-        // Single ranged GET (5.5s timeout): avoids HEAD stalls on Debrid proxies (Torrentio/Comet)
-        // while immediately capturing 302 Location redirects to CDN download URLs.
-        let detector = RedirectDetector()
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 5.5
-        cfg.timeoutIntervalForResource = 6.5
-        let session = URLSession(configuration: cfg, delegate: detector, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
+        var currentURL = url
+        for _ in 0..<4 {
+            let delegate = NoRedirectDelegate()
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 5.5
+            cfg.timeoutIntervalForResource = 7.0
+            let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+            defer { session.finishTasksAndInvalidate() }
 
-        var getReq = URLRequest(url: url)
-        getReq.httpMethod = "GET"
-        getReq.timeoutInterval = 5.5
-        getReq.setValue("bytes=0-1023", forHTTPHeaderField: "Range")
-        getReq.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
+            var req = URLRequest(url: currentURL)
+            req.httpMethod = "GET"
+            req.timeoutInterval = 5.5
+            req.setValue("bytes=0-1023", forHTTPHeaderField: "Range")
+            req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
 
-        var finalCandidate: URL? = nil
-        do {
-            let (probeData, resp) = try await session.data(for: getReq)
-            if let http = resp as? HTTPURLResponse {
-                if let target = detector.finalURL {
-                    finalCandidate = target
-                } else {
-                    let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-                    if contentType.contains("text/html") {
-                        print("[Aggregator] Rejected HTML error/challenge page pretending to be stream: \(url.absoluteString)")
+            do {
+                let (probeData, resp) = try await session.data(for: req)
+                if let next = delegate.nextLocation {
+                    guard isPlayableDirectURL(next) else {
+                        print("[Aggregator] URL redirected to unplayable/stub target: \(next.absoluteString)")
                         return nil
                     }
-                    if let headStr = String(data: probeData.prefix(64), encoding: .utf8)?.lowercased(),
-                       (headStr.contains("<!doctype html") || headStr.contains("<html")) {
-                        return nil
-                    }
-                    if (200...399).contains(http.statusCode) {
-                        finalCandidate = url
-                    } else {
-                        return nil
-                    }
+                    currentURL = next
+                    continue
                 }
-            }
-        } catch {
-            if let target = detector.finalURL {
-                finalCandidate = target
-            } else {
+
+                guard let http = resp as? HTTPURLResponse else { return nil }
+                guard (200...299).contains(http.statusCode) else {
+                    print("[Aggregator] Rejected final CDN status HTTP \(http.statusCode) for \(currentURL.host ?? "unknown")")
+                    return nil
+                }
+
+                guard isPlayableDirectURL(currentURL) else {
+                    print("[Aggregator] Rejected unplayable target: \(currentURL.absoluteString)")
+                    return nil
+                }
+
+                let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+                if contentType.contains("text/html") || contentType.contains("application/json") || contentType.contains("text/plain") {
+                    print("[Aggregator] Rejected non-video Content-Type '\(contentType)' from \(currentURL.host ?? "unknown")")
+                    return nil
+                }
+
+                if let headStr = String(data: probeData.prefix(64), encoding: .utf8)?.lowercased(),
+                   (headStr.contains("<!doctype html") || headStr.contains("<html") || headStr.contains("{\"error\"")) {
+                    print("[Aggregator] Rejected HTML/JSON error payload pretending to be stream")
+                    return nil
+                }
+
+                // Reject tiny stub/error video clips (e.g. Torrentio/RD 10-second notice MP4s are ~100KB–2MB)
+                if let rangeHeader = http.value(forHTTPHeaderField: "Content-Range"),
+                   let slashIdx = rangeHeader.lastIndex(of: "/"),
+                   let totalBytes = Int64(rangeHeader[rangeHeader.index(after: slashIdx)...].trimmingCharacters(in: .whitespaces)),
+                   totalBytes > 0 && totalBytes < 5_000_000 {
+                    print("[Aggregator] Rejected tiny stub/notice clip (\(totalBytes) bytes) from \(currentURL.host ?? "unknown")")
+                    return nil
+                } else if http.statusCode == 200,
+                          let lenStr = http.value(forHTTPHeaderField: "Content-Length"),
+                          let totalBytes = Int64(lenStr.trimmingCharacters(in: .whitespaces)),
+                          totalBytes > 0 && totalBytes < 5_000_000 {
+                    print("[Aggregator] Rejected tiny stub/notice clip (\(totalBytes) bytes) from \(currentURL.host ?? "unknown")")
+                    return nil
+                }
+
+                return currentURL
+            } catch {
+                if let next = delegate.nextLocation, isPlayableDirectURL(next) {
+                    currentURL = next
+                    continue
+                }
+                print("[Aggregator] Stream probe failed for \(currentURL.host ?? "unknown"): \(error.localizedDescription)")
                 return nil
             }
         }
-
-        let resolved = finalCandidate ?? detector.finalURL ?? url
-        if !isPlayableDirectURL(resolved) {
-            print("[Aggregator] URL redirected to unplayable/stub target: \(resolved.absoluteString)")
-            return nil
-        }
-        return resolved
+        return nil
     }
 
     func isLocalStreamingEngineAlive() async -> Bool {
@@ -582,20 +666,12 @@ class AggregatorService {
     }
 
     private func preWarmTorrentEngine(infoHash: String, requestedFileIdx: Int?, trackers: [String]) async -> Int {
-        if let requestedIdx = requestedFileIdx {
-            // Addon already specified the target video file: fire pre-warm in the background without blocking player launch
-            Task.detached {
-                await Self.pingCreateEndpoint(infoHash: infoHash, trackers: trackers)
-            }
-            return requestedIdx
-        }
-
         guard let url = URL(string: "http://127.0.0.1:11470/\(infoHash)/create") else {
-            return 0
+            return requestedFileIdx ?? 0
         }
 
         var magnetStr = "magnet:?xt=urn:btih:\(infoHash)"
-        for tr in trackers {
+        for tr in trackers.prefix(14) {
             if let encoded = tr.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
                 magnetStr += "&tr=\(encoded)"
             }
@@ -603,13 +679,16 @@ class AggregatorService {
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 2.0 // Fast 2s timeout so we never freeze the UI
+        req.timeoutInterval = 4.0 // Always await /create so :11470 registers the swarm BEFORE MPV connects!
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let payload: [String: Any] = ["torrent": magnetStr]
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
         do {
             let (data, resp) = try await URLSession.shared.data(for: req)
+            if let requestedIdx = requestedFileIdx {
+                return requestedIdx
+            }
             guard (resp as? HTTPURLResponse)?.statusCode == 200,
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 return 0
